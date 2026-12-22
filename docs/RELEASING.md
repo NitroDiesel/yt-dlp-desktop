@@ -2,7 +2,7 @@
 
 ## Release policy
 
-Stable releases are built only from a signed `vMAJOR.MINOR.PATCH` tag after the native CI and package-smoke workflows pass. The tag, `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` must contain the same version. Do not publish a package built from a dirty tree.
+Stable releases are built only from an annotated `vMAJOR.MINOR.PATCH` tag on `main` after the native CI and package-smoke workflows pass. The tag, `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` must contain the same version. Do not publish a package built from a dirty tree.
 
 Releases are numbered from 1.0.0 (v0.1.0 to v0.1.14 came before and stay as published). Raise PATCH for fixes and MINOR for new features.
 

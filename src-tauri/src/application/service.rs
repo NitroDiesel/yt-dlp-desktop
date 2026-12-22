@@ -31,7 +31,8 @@ use crate::{
         ffmpeg::run_hardware_conversion,
         thumbnails::ThumbnailStore,
         yt_dlp::{
-            RunnerEvent, build_download_args, needs_ffmpeg, network_args, probe, run_download,
+            RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg, network_args, probe,
+            run_download,
         },
     },
     persistence::Database,
@@ -583,10 +584,12 @@ impl AppService {
                     let capability = self.hardware_for(&settings, false).await;
                     if let Some(encoder) = capability.encoder_for(&conversion.codec).cloned() {
                         let conversion_options = conversion.clone();
+                        let remove_input = outcome.output_created;
                         let converter = tokio::spawn(async move {
                             run_hardware_conversion(
                                 &ffmpeg,
                                 &input,
+                                remove_input,
                                 &conversion_options,
                                 &encoder,
                                 conversion_cancel,
@@ -731,15 +734,41 @@ impl AppService {
     /// one that is already gone counts as removed.
     pub async fn remove_from_queue(&self, id: &str) -> AppResult<()> {
         let _guard = self.scheduler.lock().await;
-        if self.db.hide_job(id).await? {
-            return Ok(());
-        }
-        match self.db.job(id).await {
-            Ok(_) => Err(AppError::Validation(
+        let job = match self.db.job(id).await {
+            Ok(job) => job,
+            Err(AppError::NotFound) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !self.db.hide_job(id).await? {
+            return Err(AppError::Validation(
                 "This download is running. Stop it before removing it".into(),
-            )),
-            Err(AppError::NotFound) => Ok(()),
-            Err(error) => Err(error),
+            ));
+        }
+        self.discard_leftovers(job).await;
+        Ok(())
+    }
+
+    /// Takes a download off the history list.
+    pub async fn remove_history(&self, id: &str) -> AppResult<()> {
+        let job = self.db.job(id).await.ok();
+        self.db.remove_history(id).await?;
+        if let Some(job) = job {
+            self.discard_leftovers(job).await;
+        }
+        Ok(())
+    }
+
+    /// A stopped download that has left every list no longer needs the partial
+    /// files kept for a retry, so they are deleted in the background.
+    async fn discard_leftovers(&self, job: DownloadJob) {
+        let stopped = matches!(
+            job.status,
+            JobStatus::Failed | JobStatus::Cancelled | JobStatus::Interrupted
+        );
+        if stopped && matches!(self.db.job(&job.id).await, Err(AppError::NotFound)) {
+            tauri::async_runtime::spawn(async move {
+                discard_leftovers(&job.request).await;
+            });
         }
     }
 

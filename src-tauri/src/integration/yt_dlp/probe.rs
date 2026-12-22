@@ -11,7 +11,10 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domain::{MediaFormat, MediaPreview, MediaProbe, SubtitleTrack},
     error::{AppError, AppResult},
-    integration::process::{configure_grouped_background_process, terminate_process_tree},
+    integration::{
+        child_output::drain,
+        process::{configure_grouped_background_process, terminate_process_tree},
+    },
 };
 
 /// Reads a link's metadata. `no_playlist` analyzes only the video when the
@@ -64,7 +67,9 @@ pub async fn probe(
         .spawn()
         .map_err(|error| AppError::Process(error.to_string()))?;
     crate::integration::process::tie_to_app(&child);
-    let pid = child.id();
+    let pid = child
+        .id()
+        .ok_or_else(|| AppError::Process("yt-dlp has no process identifier".into()))?;
     let stdout = child.stdout.take().expect("piped probe stdout");
     let stderr = child.stderr.take().expect("piped probe stderr");
     let stdout_task = tokio::spawn(read_limited(stdout, 32 * 1024 * 1024));
@@ -72,23 +77,21 @@ pub async fn probe(
     let status = tokio::select! {
         status = child.wait() => Ok(status?),
         _ = cancel.cancelled() => {
-            if let Some(pid)=pid { terminate_process_tree(pid, false).await; }
+            terminate_process_tree(pid, false).await;
             let _ = child.wait().await;
             Err("Analysis cancelled")
         },
         _ = sleep(Duration::from_secs(90)) => {
-            if let Some(pid)=pid { terminate_process_tree(pid, false).await; }
+            terminate_process_tree(pid, false).await;
             let _ = child.wait().await;
             Err("Analysis timed out")
         }
     };
-    let (stdout, stdout_truncated) = stdout_task
-        .await
-        .map_err(|error| AppError::Process(error.to_string()))??;
-    let (stderr, _) = stderr_task
-        .await
-        .map_err(|error| AppError::Process(error.to_string()))??;
+    let (stdout, stderr) = (drain(pid, stdout_task).await, drain(pid, stderr_task).await);
     let status = status.map_err(|message| AppError::Process(message.into()))?;
+    let unfinished = || AppError::Process("yt-dlp did not finish its output".into());
+    let (stdout, stdout_truncated) = stdout.ok_or_else(unfinished)??;
+    let (stderr, _) = stderr.ok_or_else(unfinished)??;
     if stdout_truncated {
         return Err(AppError::Parse(
             "The collection metadata is too large to analyze safely".into(),
@@ -275,14 +278,28 @@ fn classify_probe_error(stderr: &str) -> String {
     }
 }
 pub fn redact(value: &str) -> String {
-    static URL_CREDENTIALS: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"(?i)(https?://)([^\s/@:]+):([^\s/@]+)@").unwrap());
-    static QUERY_SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
+    static URL_CREDENTIALS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@").unwrap()
+    });
+    // Media addresses carry their access grant in the query under names that
+    // differ by site, so the whole query goes.
+    static URL_QUERY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\b(https?://[^\s?#"'<>]+)[?#][^\s"'<>]+"#).unwrap()
+    });
+    // Streaming manifests put the same values in the path: /sig/<value>/.
+    static PATH_SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)/(l?sig|signature|token|hdnt[sl]|hdnea)([/=])[^/\s?"']+"#).unwrap()
+    });
+    // Query strings and quoted fields outside a full address. Short names must
+    // stand alone or follow a separator ("access_token", "Key-Pair-Id").
+    static NAMED_SECRETS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"(?i)\b(token|key|api[_-]?key|signature|sig|lsig|auth|password|passwd|secret|expires?|x-amz-[a-z-]+)=([^&\s]+)",
+            r#"(?i)\b((?:[\w-]*[_-])?(?:token|key|key-pair-id|api-?key|l?sig|signature|auth|authorization|policy|password|passwd|pwd|secret|credentials?|session|session-?id|hmac|hdnt[sl]|hdnea|expires?)|x-(?:amz|goog)-[a-z-]+)(=|["']\s*[:=]\s*["']?)[^&\s"']+"#,
         )
         .unwrap()
     });
+    static BEARER: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"(?i)\b(bearer)\s+[\w.~+/=-]+").unwrap());
     static PRIVATE_HEADERS: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie)\s*:\s*[^\r\n]+",
@@ -293,12 +310,21 @@ pub fn redact(value: &str) -> String {
         dirs::home_dir().and_then(|path| {
             path.to_str().map(|path| {
                 let prefix = if cfg!(windows) { "(?i)" } else { "" };
-                regex::Regex::new(&format!("{prefix}{}", regex::escape(path))).unwrap()
+                // Python prints Windows paths in errors with doubled separators.
+                let pattern = path
+                    .split(['/', '\\'])
+                    .map(regex::escape)
+                    .collect::<Vec<_>>()
+                    .join(r"[\\/]+");
+                regex::Regex::new(&format!("{prefix}{pattern}")).unwrap()
             })
         })
     });
     let value = URL_CREDENTIALS.replace_all(value, "$1[redacted]@");
-    let value = QUERY_SECRETS.replace_all(&value, "$1=[redacted]");
+    let value = URL_QUERY.replace_all(&value, "$1?[redacted]");
+    let value = PATH_SECRETS.replace_all(&value, "/$1$2[redacted]");
+    let value = NAMED_SECRETS.replace_all(&value, "$1$2[redacted]");
+    let value = BEARER.replace_all(&value, "$1 [redacted]");
     let value = PRIVATE_HEADERS
         .replace_all(&value, "$1: [redacted]")
         .into_owned();
@@ -321,6 +347,37 @@ mod tests {
         assert!(!value.contains("Bearer"));
         if let Some(home) = dirs::home_dir().and_then(|path| path.to_str().map(str::to_owned)) {
             assert_eq!(redact(&format!("failed at {home}")), "failed at [home]");
+        }
+    }
+
+    #[test]
+    fn redacts_signed_media_addresses_and_named_secrets() {
+        for value in [
+            "https://cdn.test/v.mp4?Policy=private&Signature=private&Key-Pair-Id=private",
+            "https://cdn.test/v.mp4?anything=private",
+            "https://site.test/cb#access_token=private",
+            "https://m.test/api/manifest/expire/1/sig/private/lsig/private/index.m3u8",
+            "https://cdn.test/hdntl=private/v.m3u8",
+            "access_token=private",
+            "refresh-token=private",
+            "Policy=private Key-Pair-Id=private X-Amz-Signature=private",
+            r#"{"access_token": "private"}"#,
+            "sent Bearer private",
+            "socks5://user:private@proxy.test:1080",
+        ] {
+            let redacted = redact(value);
+            assert!(!redacted.contains("private"), "{redacted}");
+        }
+        for value in [
+            "ERROR: [youtube] abc: Video unavailable. monkey=1",
+            "HTTP Error 403 for https://cdn.test/path/video.mp4",
+            "Unable to extract signature function",
+        ] {
+            assert_eq!(redact(value), value);
+        }
+        if let Some(home) = dirs::home_dir().and_then(|path| path.to_str().map(str::to_owned)) {
+            let doubled = home.replace('\\', r"\\");
+            assert_eq!(redact(&format!("denied: {doubled}")), "denied: [home]");
         }
     }
 

@@ -49,6 +49,7 @@ There are good yt-dlp front-ends already, such as [Parabolic](https://github.com
 - Downloads only part of a video, with a preview that plays just the selected part, and exact cuts or a faster keyframe cut.
 - Downloads list filtered by Downloading, Completed, and Stopped, with pause, reorder, retry, cancel, open, and show in folder.
 - Remove a download from the list and choose whether to keep its file or move it to the Recycle Bin or Trash. Select several with Ctrl/⌘-click, Shift-click, Select all, or Ctrl/⌘+A, then remove them, and optionally their files, in one step.
+- A single download works in a `.yt-dlp-desktop-…` folder inside the destination, so it never touches a file that is already there, and gets the next free name, such as "name (2).mp4", if one is taken. The folder goes away when the download finishes or is removed from the list.
 - Remembers your last folder, accent color, theme, and sidebar layout.
 - Optional re-encode to H.264, HEVC, or AV1 on an NVIDIA or AMD GPU.
 
