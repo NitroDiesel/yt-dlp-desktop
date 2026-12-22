@@ -26,6 +26,44 @@ export function hasDeletableFile(job: DownloadJob): boolean {
   return job.status === "completed" && Boolean(job.outputPath) && !job.request.isPlaylist;
 }
 
+/** The same file can be written with either slash or another case on Windows. */
+function pathKey(path: string): string {
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(path)
+    ? path.replaceAll("/", "\\").toLowerCase()
+    : path;
+}
+
+/**
+ * The files that removing `leaving` may also move to the trash, each once with
+ * every leaving download that recorded it; the last of those may delete it. A file
+ * that a download outside `leaving` still uses is only counted in `kept`.
+ */
+export function removableFiles(
+  leaving: DownloadJob[],
+  queue: DownloadJob[],
+  history: DownloadJob[],
+): { files: string[][]; kept: number } {
+  const leavingIds = new Set(leaving.map((job) => job.id));
+  const stillUsed = new Set(
+    [...queue, ...history].flatMap((job) =>
+      job.outputPath && !leavingIds.has(job.id) ? [pathKey(job.outputPath)] : [],
+    ),
+  );
+  const byPath = new Map<string, string[]>();
+  for (const job of leaving) {
+    if (!job.outputPath || !hasDeletableFile(job)) continue;
+    const key = pathKey(job.outputPath);
+    byPath.set(key, [...(byPath.get(key) ?? []), job.id]);
+  }
+  // A playlist records one of its files but can't delete it, so it only goes along.
+  for (const job of leaving) {
+    const sharing = job.outputPath && byPath.get(pathKey(job.outputPath));
+    if (sharing && !sharing.includes(job.id)) sharing.unshift(job.id);
+  }
+  const files = [...byPath].filter(([key]) => !stillUsed.has(key)).map(([, ids]) => ids);
+  return { files, kept: byPath.size - files.length };
+}
+
 export function isStopped(status: JobStatus): boolean {
   return (
     status === "failed" || status === "cancelled" || status === "interrupted"
@@ -74,14 +112,32 @@ export function visibleDownloads(
 }
 
 /**
- * Counts per sidebar filter. Runs on every progress event, so it skips the
- * sort in mergeDownloads; the queue's copy of a job wins, as it does there.
+ * The picked rows the current filter shows, in table order. A picked download
+ * can leave the filter by finishing; it then no longer counts as picked.
+ */
+export function visiblePicks(state: {
+  queue: DownloadJob[];
+  history: DownloadJob[];
+  filter: DownloadFilter;
+  picked: string[];
+}): string[] {
+  if (state.picked.length === 0) return [];
+  const picked = new Set(state.picked);
+  return visibleDownloads(state.queue, state.history, state.filter)
+    .filter((job) => picked.has(job.id))
+    .map((job) => job.id);
+}
+
+/**
+ * Counts per sidebar filter, plus `failed`, the part of `stopped` that really
+ * failed. Runs on every progress event, so it skips the sort in mergeDownloads;
+ * the queue's copy of a job wins, as it does there.
  */
 export function countDownloads(
   queue: DownloadJob[],
   history: DownloadJob[],
-): Record<DownloadFilter, number> {
-  const counts = { all: 0, downloading: 0, completed: 0, stopped: 0 };
+): Record<DownloadFilter | "failed", number> {
+  const counts = { all: 0, downloading: 0, completed: 0, stopped: 0, failed: 0 };
   const seen = new Set<string>();
   for (const list of [queue, history]) {
     for (const job of list) {
@@ -89,6 +145,7 @@ export function countDownloads(
       seen.add(job.id);
       counts.all += 1;
       counts[filterFor(job.status)] += 1;
+      if (job.status === "failed") counts.failed += 1;
     }
   }
   return counts;

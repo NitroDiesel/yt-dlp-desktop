@@ -1,6 +1,18 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import type { AppSettings, DownloadJob } from "../types/contracts";
-import { readyToAutoUpdate, useAppStore } from "./store";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppSettings, DownloadJob, DownloadRequest, MediaProbe } from "../types/contracts";
+import { attempt, readyToAutoUpdate, useAppStore } from "./store";
+
+const api = vi.hoisted(() => ({
+  analyze: vi.fn(),
+  cancelProbe: vi.fn(),
+  checkAppUpdate: vi.fn(),
+  installAppUpdate: vi.fn(),
+  enqueue: vi.fn(),
+  retryJob: vi.fn(),
+  reorderJob: vi.fn(),
+  clearCompleted: vi.fn(),
+}));
+vi.mock("../lib/api", () => ({ appApi: api }));
 
 const settings = { autoUpdateApp: true } as AppSettings;
 
@@ -58,6 +70,166 @@ describe("readyToAutoUpdate", () => {
     expect(ready()).toBe(false);
     useAppStore.setState({ appUpdate: { version: "1.2.0", installing: true } });
     expect(ready()).toBe(false);
+  });
+});
+
+describe("App updates", () => {
+  const found = { version: "1.3.0", currentVersion: "1.2.0" };
+  const update = () => useAppStore.getState().appUpdate;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    api.checkAppUpdate.mockResolvedValue(found);
+    api.installAppUpdate.mockRejectedValue("timeout");
+    useAppStore.setState({ appUpdate: undefined });
+  });
+
+  it("clears a failed install when checked by hand", async () => {
+    const { checkAppUpdate, installAppUpdate } = useAppStore.getState();
+    await checkAppUpdate();
+    await installAppUpdate();
+    expect(update()?.error).toBe("timeout");
+
+    await checkAppUpdate();
+    expect(update()).toMatchObject({ version: "1.3.0", installing: false, failures: 0 });
+    expect(update()?.error).toBeUndefined();
+  });
+
+  it("retries by itself at later checks, but not forever", async () => {
+    const { checkAppUpdate, installAppUpdate } = useAppStore.getState();
+    for (let failure = 1; failure <= 3; failure += 1) {
+      await checkAppUpdate(true);
+      expect(update()?.error).toBeUndefined();
+      await installAppUpdate();
+    }
+    await checkAppUpdate(true);
+    expect(update()?.error).toBe("timeout");
+
+    // A newer release starts over.
+    api.checkAppUpdate.mockResolvedValue({ ...found, version: "1.3.1" });
+    await checkAppUpdate(true);
+    expect(update()).toEqual({ version: "1.3.1", installing: false, failures: 0 });
+  });
+
+  it("leaves an install in progress alone", async () => {
+    const installing = { version: "1.3.0", installing: true, downloaded: 5, total: 10 };
+    useAppStore.setState({ appUpdate: installing });
+    api.checkAppUpdate.mockResolvedValue(null);
+    await useAppStore.getState().checkAppUpdate(true);
+    expect(update()).toEqual(installing);
+  });
+});
+
+describe("Reading a link", () => {
+  const probeOf = (url: string) => ({ url, title: url }) as MediaProbe;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    api.cancelProbe.mockResolvedValue(undefined);
+    useAppStore.setState({
+      draftUrl: "",
+      probe: undefined,
+      isAnalyzing: false,
+      analyzeError: undefined,
+      wholePlaylist: false,
+    });
+  });
+
+  it("drops the analysis of a link that is edited meanwhile", async () => {
+    let finish!: (probe: MediaProbe) => void;
+    api.analyze.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
+    const { setDraftUrl, analyze } = useAppStore.getState();
+    setDraftUrl("https://e.com/A");
+    const reading = analyze("https://e.com/A");
+
+    setDraftUrl("https://e.com/B");
+    expect(useAppStore.getState().isAnalyzing).toBe(false);
+    expect(api.cancelProbe).toHaveBeenCalledOnce();
+
+    finish(probeOf("https://e.com/A"));
+    await reading;
+    expect(useAppStore.getState().probe).toBeUndefined();
+  });
+
+  it("starts the next analysis only after the cancel has gone through", async () => {
+    let cancelled!: () => void;
+    api.cancelProbe.mockReturnValue(new Promise<void>((resolve) => (cancelled = resolve)));
+    api.analyze.mockReturnValueOnce(new Promise(() => {}));
+    api.analyze.mockResolvedValueOnce(probeOf("https://e.com/B"));
+    const { setDraftUrl, analyze } = useAppStore.getState();
+    void analyze("https://e.com/A");
+    setDraftUrl("https://e.com/B");
+    const reading = analyze("https://e.com/B");
+    expect(api.analyze).toHaveBeenCalledTimes(1);
+
+    cancelled();
+    await reading;
+    expect(useAppStore.getState().probe?.url).toBe("https://e.com/B");
+  });
+});
+
+describe("Queue order", () => {
+  const queued = (id: string): DownloadJob => ({ ...job("queued"), id });
+  const order = () => useAppStore.getState().queue.map((item) => item.id);
+  const request = {} as DownloadRequest;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    useAppStore.setState({
+      filter: "completed",
+      queue: [queued("a"), queued("b")],
+      history: [],
+      picked: ["a"],
+      inspector: null,
+      actionError: undefined,
+    });
+  });
+
+  it("puts a download added to the queue last and one started now first", async () => {
+    api.enqueue.mockResolvedValueOnce(queued("later")).mockResolvedValueOnce(queued("now"));
+    await useAppStore.getState().enqueue(request, false);
+    await useAppStore.getState().enqueue(request, true);
+    expect(order()).toEqual(["now", "a", "b", "later"]);
+    // The filter changed, so the old picks are gone.
+    expect(useAppStore.getState()).toMatchObject({ filter: "downloading", picked: [] });
+  });
+
+  it("puts a retry first", async () => {
+    api.retryJob.mockResolvedValue(queued("again"));
+    await useAppStore.getState().retry("a");
+    expect(order()).toEqual(["again", "a", "b"]);
+  });
+
+  it("keeps a newer copy that an event delivered before the reply", async () => {
+    api.enqueue.mockImplementation(async () => {
+      useAppStore.getState().updateJob({ ...queued("now"), status: "downloading" });
+      return queued("now");
+    });
+    await useAppStore.getState().enqueue(request, true);
+    expect(order()).toEqual(["now", "a", "b"]);
+    expect(useAppStore.getState().queue[0].status).toBe("downloading");
+  });
+
+  it("follows the backend's order after a move without losing live progress", async () => {
+    const live = { ...queued("live"), status: "downloading" as const, progress: { percent: 40 } };
+    useAppStore.setState({ queue: [live, queued("a"), queued("b")] });
+    api.reorderJob.mockResolvedValue([{ ...live, progress: {} }, queued("b"), queued("a")]);
+    await useAppStore.getState().reorder("b", "up");
+    expect(order()).toEqual(["live", "b", "a"]);
+    expect(useAppStore.getState().queue[0].progress.percent).toBe(40);
+  });
+
+  it("keeps the details of another download open when the list is cleared", async () => {
+    useAppStore.setState({ inspector: { kind: "job", id: "a" } });
+    await useAppStore.getState().clearCompleted();
+    expect(useAppStore.getState().inspector).toEqual({ kind: "job", id: "a" });
+  });
+
+  it("reports why an action failed until the next one", async () => {
+    await attempt("Couldn't open the file", () => Promise.reject("The file is gone"));
+    expect(useAppStore.getState().actionError).toBe("Couldn't open the file. The file is gone.");
+    await attempt("Couldn't open the file", async () => undefined);
+    expect(useAppStore.getState().actionError).toBeUndefined();
   });
 });
 
