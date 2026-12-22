@@ -19,6 +19,8 @@ import {
 import { useAppStore, type SettingsSection } from "../../app/store";
 import { Select } from "../../components/Select";
 import { Toggle } from "../../components/Toggle";
+import { asSentence } from "../../lib/format";
+import { useModalDialog } from "../../lib/useModalDialog";
 import type {
   AccentColor,
   AppSettings,
@@ -231,7 +233,16 @@ function UpdatesSection({
     }
   }
 
-  const status = appUpdate?.error ? (
+  function tryAgain() {
+    setCheck({ state: "idle" });
+    void installAppUpdate();
+  }
+
+  const status = check.state === "error" ? (
+    <span className="field__error" role="alert">
+      {check.message}
+    </span>
+  ) : appUpdate?.error ? (
     <span className="field__error" role="alert">
       {appUpdate.error}
     </span>
@@ -242,10 +253,6 @@ function UpdatesSection({
     </span>
   ) : check.state === "current" ? (
     <span role="status">You have the latest version.</span>
-  ) : check.state === "error" ? (
-    <span className="field__error" role="alert">
-      {check.message}
-    </span>
   ) : (
     "New versions come from the project's GitHub releases and are checked against its signing key."
   );
@@ -266,15 +273,28 @@ function UpdatesSection({
               {appUpdate.installing ? "Updating…" : "Restart and update"}
             </button>
           ) : (
-            <button
-              type="button"
-              className="button button--outline button--compact"
-              disabled={check.state === "checking"}
-              onClick={() => void checkNow()}
-            >
-              <RefreshCw aria-hidden="true" />
-              {check.state === "checking" ? "Checking…" : "Check for updates"}
-            </button>
+            <>
+              <button
+                type="button"
+                className="button button--outline button--compact"
+                disabled={check.state === "checking"}
+                onClick={() => void checkNow()}
+              >
+                <RefreshCw aria-hidden="true" />
+                {check.state === "checking" ? "Checking…" : "Check for updates"}
+              </button>
+              {appUpdate && (
+                <button
+                  type="button"
+                  className="button button--primary button--compact"
+                  disabled={check.state === "checking" || running}
+                  title={running ? "Available after the current downloads finish" : undefined}
+                  onClick={tryAgain}
+                >
+                  Try again
+                </button>
+              )}
+            </>
           )
         }
       />
@@ -312,11 +332,13 @@ export function SettingsView() {
   const ensureHardwareAcceleration = useAppStore(
     (state) => state.ensureHardwareAcceleration,
   );
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const dialogRef = useModalDialog();
+  const askingToDiscard = useRef(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState<AppSettings | undefined>(settings);
   const [saveState, setSaveState] = useState<"idle" | "saving" | "error">("idle");
+  const [saveError, setSaveError] = useState("");
   const [checking, setChecking] = useState(false);
   const [engineUpdate, setEngineUpdate] = useState<{
     state: "idle" | "updating" | "done" | "error";
@@ -330,10 +352,6 @@ export function SettingsView() {
     setDraft(settings);
   }
   useEffect(() => ensureHardwareAcceleration(), [ensureHardwareAcceleration]);
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
-  }, []);
 
   const visibleSections = useMemo(() => matchingSections(query), [query]);
 
@@ -352,12 +370,15 @@ export function SettingsView() {
 
   async function close() {
     if (dirty) {
+      if (askingToDiscard.current) return;
+      askingToDiscard.current = true;
       const discard = await confirm("Your changes haven't been saved.", {
         title: "Discard changes?",
         kind: "warning",
         okLabel: "Discard",
         cancelLabel: "Keep editing",
       }).catch(() => true);
+      askingToDiscard.current = false;
       if (!discard) return;
     }
     closeSettings();
@@ -406,7 +427,8 @@ export function SettingsView() {
     try {
       await saveSettings(current);
       setSaveState("idle");
-    } catch {
+    } catch (error) {
+      setSaveError(asSentence(error));
       setSaveState("error");
     }
   }
@@ -438,6 +460,8 @@ export function SettingsView() {
     setChecking(true);
     try {
       await refreshEngineStatus();
+    } catch (error) {
+      setEngineUpdate({ state: "error", message: String(error) });
     } finally {
       setChecking(false);
     }
@@ -937,6 +961,11 @@ export function SettingsView() {
         event.preventDefault();
         void close();
       }}
+      onClose={() => {
+        // The browser can close a dialog on a second Escape without asking.
+        if (dirty) dialogRef.current?.showModal();
+        void close();
+      }}
       onKeyDown={(event) => {
         const target = event.target as HTMLElement;
         if (event.key === "/" && !["INPUT", "TEXTAREA"].includes(target.tagName)) {
@@ -997,12 +1026,19 @@ export function SettingsView() {
 
         {(dirty || saveState === "error") && (
           <div className="save-strip" role="region" aria-label="Unsaved changes">
-            <p>
-              {saveState === "error"
-                ? "Settings couldn't be saved. Check the highlighted values and try again."
-                : "You have unsaved changes."}
-            </p>
-            <button type="button" className="button button--ghost" onClick={() => setDraft(settings)}>
+            {saveState === "error" ? (
+              <p role="alert">Settings couldn't be saved. {saveError}</p>
+            ) : (
+              <p>You have unsaved changes.</p>
+            )}
+            <button
+              type="button"
+              className="button button--ghost"
+              onClick={() => {
+                setDraft(settings);
+                setSaveState("idle");
+              }}
+            >
               Discard
             </button>
             <button

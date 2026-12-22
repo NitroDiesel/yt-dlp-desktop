@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -6,7 +6,7 @@ import { chooseOption } from "../../test/select";
 import type { AppSettings, DependencyInfo } from "../../types/contracts";
 import { SettingsView } from "./SettingsView";
 
-const dialogMocks = vi.hoisted(() => ({ open: vi.fn() }));
+const dialogMocks = vi.hoisted(() => ({ open: vi.fn(), confirm: vi.fn() }));
 vi.mock("@tauri-apps/plugin-dialog", () => dialogMocks);
 
 const settings: AppSettings = {
@@ -241,6 +241,73 @@ describe("SettingsView", () => {
     await user.click(screen.getByRole("switch", { name: "Update automatically" }));
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     expect(saveSettings).toHaveBeenCalledWith(expect.objectContaining({ autoUpdateApp: false }));
+  });
+
+  it("offers to try a failed app update again", async () => {
+    const user = userEvent.setup();
+    const installAppUpdate = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({
+      installAppUpdate,
+      queue: [],
+      appUpdate: { version: "1.3.0", installing: false, error: "The app update failed: timeout" },
+    });
+    render(<SettingsView />);
+    await openSection(user, "Updates");
+
+    expect(screen.getByRole("alert")).toHaveTextContent("timeout");
+    expect(screen.getByRole("button", { name: "Check for updates" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(installAppUpdate).toHaveBeenCalledOnce();
+  });
+
+  it("says why settings couldn't be saved, and Discard clears it", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ saveSettings: vi.fn().mockRejectedValue("Enter a valid proxy URL") });
+    render(<SettingsView />);
+    await user.type(screen.getByLabelText("Filename template"), "x");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Settings couldn't be saved. Enter a valid proxy URL.",
+    );
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument();
+  });
+
+  it("follows a dialog the browser closed by itself, but not past unsaved edits", async () => {
+    const user = userEvent.setup();
+    dialogMocks.confirm.mockResolvedValue(false);
+    render(<SettingsView />);
+    const dialog = screen.getByRole<HTMLDialogElement>("dialog");
+    await user.type(screen.getByLabelText("Filename template"), "x");
+
+    dialog.open = false;
+    fireEvent(dialog, new Event("close"));
+    expect(dialog.open).toBe(true);
+    expect(dialogMocks.confirm).toHaveBeenCalledOnce();
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    fireEvent(dialog, new Event("close"));
+    expect(useAppStore.getState().settingsOpen).toBe(false);
+  });
+
+  it("returns focus to what opened it", () => {
+    const page = (open: boolean) => (
+      <>
+        <button type="button">Open</button>
+        {open && <SettingsView />}
+      </>
+    );
+    const view = render(page(false));
+    const opener = screen.getByRole("button", { name: "Open" });
+    opener.focus();
+    view.rerender(page(true));
+    screen.getByLabelText("Search settings").focus();
+    expect(opener).not.toHaveFocus();
+    view.rerender(page(false));
+    expect(opener).toHaveFocus();
   });
 
   it("closes from the close button", async () => {
