@@ -47,9 +47,9 @@ Application service ───── Queue scheduler
 A new job never reuses, changes, or replaces a file it didn't create, unless **Replace a file that already exists** is on. yt-dlp alone can't guarantee that: it accepts an existing file with the right name as the finished download, post-processes it in place, and deletes it as the source of an audio conversion.
 
 - A single-media job therefore runs in its own folder in the destination, `.yt-dlp-desktop-<request hash>`. Finished files are then moved out together under the first free name ("name.mp4", "name (2).mp4", and so on; "name_2.mp4" with restricted names). Names are claimed by creating them, so concurrent jobs can't pick the same one.
-- The folder name depends only on the request, so a retry continues the partial download. The folder is removed after success; a failed or cancelled download keeps its partial files there.
+- The folder name depends only on the request, so a retry continues the partial download. The folder is removed after success; a failed or cancelled download keeps its partial files there until it is retried or removed from the list. Removing it deletes the folder in the background, claiming it first so a new job for the same request takes a fresh folder instead.
 - Clips add their section to the name: `Title [id] [clip 1m05s-1m30s].mp4`.
-- Playlist jobs download straight into the destination and skip items that already exist, so a retry or a repeat run continues instead of downloading everything again. The runner reports such an item as not created by the job.
+- Playlist jobs download straight into the destination and skip items that already exist, so a retry or a repeat run continues instead of downloading everything again. The runner reports such an item as not created by the job. This is yt-dlp's own behavior, with two consequences: a repeat run in another quality also skips the items already there, and an audio-only playlist job can take an existing video with the same name for its download, convert it, and delete it.
 - With `--max-downloads`, yt-dlp exits with code 101 at the limit. That is a success if a file was reported.
 
 ## Persistence and recovery
