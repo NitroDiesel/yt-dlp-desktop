@@ -133,7 +133,7 @@ pub async fn remove_history_entry(
     service: State<'_, Arc<AppService>>,
     job_id: String,
 ) -> AppResult<()> {
-    service.db.remove_history(&job_id).await
+    service.remove_history(&job_id).await
 }
 /// Moves a completed download's file to the Recycle Bin or Trash before its entry
 /// is removed. A file that is already gone counts as done. A file another listed

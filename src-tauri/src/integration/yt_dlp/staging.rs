@@ -150,6 +150,43 @@ impl Drop for StagingFolder {
     }
 }
 
+/// Deletes the private folders a stopped download left in its destination, once
+/// its entry is gone. Each folder is claimed first, so a job starting the same
+/// request meanwhile takes a fresh one instead. Only names this module creates
+/// are touched.
+pub async fn discard_leftovers(request: &DownloadRequest) {
+    if request.is_playlist {
+        return;
+    }
+    let base = format!(".yt-dlp-desktop-{}", StagingOptions::new(request).key);
+    let Ok(mut entries) = fs::read_dir(&request.destination).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ours = name == base
+            || name
+                .strip_prefix(base.as_str())
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|copy| copy.parse::<u32>().is_ok());
+        let path = entry.path();
+        if !ours || !entry.file_type().await.is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let claimed = IN_USE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(path.clone());
+        if claimed {
+            let _ = fs::remove_dir_all(&path).await;
+            IN_USE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&path);
+        }
+    }
+}
+
 /// Partial files, and single streams or temporary files left by an attempt that
 /// stopped before merging.
 fn is_leftover(name: &str, stems: &[String]) -> bool {
@@ -303,5 +340,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retry.path(), path);
+    }
+
+    #[tokio::test]
+    async fn removing_a_stopped_download_deletes_only_its_own_folders() {
+        let destination = tempfile::tempdir().unwrap();
+        let request = DownloadRequest {
+            url: "https://example.com/video".into(),
+            destination: destination.path().to_string_lossy().into_owned(),
+            filename_template: "%(title)s.%(ext)s".into(),
+            thumbnail: None,
+            is_playlist: false,
+            options: Default::default(),
+        };
+        let key = StagingOptions::new(&request).key;
+        let own = destination.path().join(format!(".yt-dlp-desktop-{key}"));
+        let copy = destination.path().join(format!(".yt-dlp-desktop-{key}-2"));
+        let other = destination.path().join(".yt-dlp-desktop-0000000000000000");
+        for folder in [&own, &copy, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("T.mp4.part"), "partial").unwrap();
+        }
+        let running = destination.path().join(format!(".yt-dlp-desktop-{key}-3"));
+        std::fs::create_dir(&running).unwrap();
+        IN_USE.lock().unwrap().insert(running.clone());
+
+        discard_leftovers(&request).await;
+
+        assert!(!own.exists() && !copy.exists());
+        assert!(other.exists(), "another request's folder stays");
+        assert!(running.exists(), "a folder in use stays");
+        IN_USE.lock().unwrap().remove(&running);
     }
 }
