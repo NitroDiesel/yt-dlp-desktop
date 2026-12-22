@@ -71,6 +71,12 @@ jobs:
         if: runner.os != 'Windows'
         run: bash ./scripts/verify-sidecars.sh '${{ matrix.target }}'
       - run: pnpm tauri build --target '${{ matrix.target }}' --bundles '${{ matrix.bundles }}'
+      # The AppImage bundler leaves its linuxdeploy helpers, which are AppImages
+      # too, in bundle/appimage/tools. Remove them so no later step takes one
+      # for the app package.
+      - name: Remove AppImage build tools
+        if: runner.os == 'Linux'
+        run: rm -rf 'src-tauri/target/${{ matrix.target }}/release/bundle/appimage/tools'
       - name: Verify Windows installer contains every sidecar
         if: runner.os == 'Windows'
         shell: pwsh
