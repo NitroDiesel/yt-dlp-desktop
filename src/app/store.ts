@@ -1,12 +1,16 @@
 import { create } from "zustand";
 import { appApi } from "../lib/api";
+import { asSentence } from "../lib/format";
 import {
   filterFor,
   findJob,
   hasDeletableFile,
   isRunning,
   isVideoInPlaylist,
+  jobTitle,
+  removableFiles,
   visibleDownloads,
+  visiblePicks,
   type DownloadFilter,
 } from "../lib/jobs";
 import type {
@@ -36,6 +40,8 @@ export interface AppUpdateState {
   downloaded?: number;
   total?: number;
   error?: string;
+  /** Failed installs since the last manual check; limits automatic retries. */
+  failures?: number;
 }
 
 /** A plain click picks one row; Ctrl/⌘ adds or drops a row; Shift picks a range. */
@@ -68,6 +74,10 @@ interface AppState {
   sidebarCollapsed: boolean;
   /** Link in the New download dialog; also filled by paste-anywhere. */
   draftUrl: string;
+  /** The link names a video inside a playlist, and the whole playlist was chosen. */
+  wholePlaylist: boolean;
+  /** Why the last action on a download failed; shown above the status bar. */
+  actionError?: string;
   initialized: boolean;
   fatalError?: string;
   settings?: AppSettings;
@@ -84,7 +94,11 @@ interface AppState {
   showSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
   setSettingsSection: (section: SettingsSection) => void;
-  checkAppUpdate: () => Promise<AppUpdateInfo | null>;
+  /**
+   * Looks for a new release. A manual check clears a failed install so it can be
+   * tried again; an automatic one does so only a few times per release.
+   */
+  checkAppUpdate: (automatic?: boolean) => Promise<AppUpdateInfo | null>;
   installAppUpdate: () => Promise<void>;
   openNewDownload: (url?: string) => void;
   closeNewDownload: () => void;
@@ -94,7 +108,9 @@ interface AppState {
   clearPicked: () => void;
   closeInspector: () => void;
   toggleSidebar: () => void;
+  /** Changes the link and drops what was read, or is being read, from the old one. */
   setDraftUrl: (url: string) => void;
+  setWholePlaylist: (wholePlaylist: boolean) => void;
   initialize: () => Promise<void>;
   analyze: (url: string, noPlaylist?: boolean) => Promise<void>;
   cancelAnalysis: () => Promise<void>;
@@ -115,6 +131,7 @@ interface AppState {
   /**
    * Removes downloads from the list, first moving their files to the trash when
    * asked. A download whose file can't be moved stays, and so does the dialog.
+   * Downloads that have started since stay too, and the app says so.
    */
   removeJobs: (jobIds: string[], deleteFiles?: boolean) => Promise<void>;
   clearCompleted: () => Promise<void>;
@@ -140,13 +157,50 @@ function readSidebarCollapsed(): boolean {
 
 function mergeJob(items: DownloadJob[], job: DownloadJob): DownloadJob[] {
   const index = items.findIndex((item) => item.id === job.id);
-  if (index < 0) return [job, ...items];
+  if (index < 0) return [...items, job];
   const next = items.slice();
   next[index] = job;
   return next;
 }
 
+/**
+ * Puts a new job where the backend queues it: first when it starts now, last
+ * otherwise. An event may have delivered a newer copy already; that one stays.
+ */
+function placeJob(queue: DownloadJob[], job: DownloadJob, first: boolean): DownloadJob[] {
+  const newest = queue.find((item) => item.id === job.id) ?? job;
+  const others = queue.filter((item) => item.id !== job.id);
+  return first ? [newest, ...others] : [...others, newest];
+}
+
+/** Runs a download action and shows why it failed above the status bar. */
+export async function attempt(failure: string, action: () => Promise<unknown>): Promise<void> {
+  useAppStore.setState({ actionError: undefined });
+  try {
+    await action();
+  } catch (error) {
+    useAppStore.setState({ actionError: `${failure}. ${asSentence(error)}` });
+  }
+}
+
 let hardwareRequest: Promise<void> | undefined;
+
+/** A cancel still on its way, so it can't stop the analysis started after it. */
+let probeCancel: Promise<void> | undefined;
+
+function cancelProbe(): Promise<void> {
+  const request = appApi
+    .cancelProbe()
+    .catch(() => undefined)
+    .finally(() => {
+      if (probeCancel === request) probeCancel = undefined;
+    });
+  probeCancel = request;
+  return request;
+}
+
+/** Automatic installs of one release before it waits for a manual check. */
+const MAX_UPDATE_FAILURES = 3;
 
 /** How often a running app looks for a new release; it also checks at launch. */
 const APP_UPDATE_INTERVAL = 6 * 60 * 60 * 1000;
@@ -175,6 +229,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   newDownloadOpen: false,
   sidebarCollapsed: readSidebarCollapsed(),
   draftUrl: "",
+  wholePlaylist: false,
   initialized: false,
   dependencies: [],
   queue: [],
@@ -196,34 +251,43 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
   closeSettings: () => set({ settingsOpen: false }),
   setSettingsSection: (settingsSection) => set({ settingsSection }),
-  checkAppUpdate: async () => {
+  checkAppUpdate: async (automatic = false) => {
     const update = await appApi.checkAppUpdate();
-    set((state) => ({
-      appUpdate: update
-        ? state.appUpdate?.version === update.version
-          ? state.appUpdate
-          : { version: update.version, installing: false }
-        : undefined,
-    }));
+    set(({ appUpdate: known }) => {
+      if (known?.installing) return {};
+      if (!update) return { appUpdate: undefined };
+      const failures = known?.version === update.version ? (known.failures ?? 0) : 0;
+      if (automatic && failures >= MAX_UPDATE_FAILURES) return {};
+      return {
+        appUpdate: {
+          version: update.version,
+          installing: false,
+          failures: automatic ? failures : 0,
+        },
+      };
+    });
     return update;
   },
   installAppUpdate: async () => {
     const update = get().appUpdate;
     if (!update || update.installing) return;
-    set({ appUpdate: { version: update.version, installing: true } });
+    const { version, failures = 0 } = update;
+    set({ appUpdate: { version, installing: true, failures } });
     try {
       // Resolves only if the restart fails; otherwise the app closes here.
       await appApi.installAppUpdate();
     } catch (error) {
-      set({ appUpdate: { version: update.version, installing: false, error: String(error) } });
+      set({
+        appUpdate: { version, installing: false, error: String(error), failures: failures + 1 },
+      });
     }
   },
   openNewDownload: (url) => {
     set({ settingsOpen: false, newDownloadOpen: true });
     get().ensureHardwareAcceleration();
     if (url) {
-      set({ draftUrl: url });
       // A video inside a playlist starts as "just this video"; the dialog can widen it.
+      set({ draftUrl: url, wholePlaylist: false });
       if (isVideoInPlaylist(url)) void get().analyze(url, true);
       else void get().analyze(url);
     }
@@ -233,6 +297,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({
       newDownloadOpen: false,
       draftUrl: "",
+      wholePlaylist: false,
       probe: undefined,
       analyzeError: undefined,
     });
@@ -242,7 +307,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ inspector: { kind: "job", id: jobId }, picked: [], pickAnchor: jobId });
       return;
     }
-    const { queue, history, filter, inspector, picked, pickAnchor } = get();
+    const { queue, history, filter, inspector, pickAnchor } = get();
+    const picked = visiblePicks(get());
     const order = visibleDownloads(queue, history, filter).map((job) => job.id);
     // Picking more rows starts from the row already open in Download details.
     const open = inspector?.kind === "job" && order.includes(inspector.id) ? inspector.id : undefined;
@@ -275,9 +341,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   setDraftUrl: (draftUrl) => {
-    if (draftUrl === get().draftUrl) return;
-    set({ draftUrl, probe: undefined, analyzeError: undefined });
+    const { draftUrl: previous, isAnalyzing, analysisRevision } = get();
+    if (draftUrl === previous) return;
+    set({
+      draftUrl,
+      probe: undefined,
+      analyzeError: undefined,
+      isAnalyzing: false,
+      analysisRevision: analysisRevision + 1,
+      ...(draftUrl.trim() !== previous.trim() && { wholePlaylist: false }),
+    });
+    if (isAnalyzing) void cancelProbe();
   },
+  setWholePlaylist: (wholePlaylist) => set({ wholePlaylist }),
   updateEngine: async () => {
     set({ dependencies: await appApi.updateEngine() });
   },
@@ -294,7 +370,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           })),
         );
         const check = () => {
-          if (get().settings?.autoUpdateApp) void get().checkAppUpdate().catch(() => null);
+          if (get().settings?.autoUpdateApp) void get().checkAppUpdate(true).catch(() => null);
         };
         appUpdateTimer = setInterval(check, APP_UPDATE_INTERVAL);
         check();
@@ -315,6 +391,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       analysisRevision: revision,
     });
     try {
+      if (probeCancel) await probeCancel;
+      if (get().analysisRevision !== revision) return;
       const probe = await appApi.analyze(url, noPlaylist);
       if (get().analysisRevision === revision) set({ probe });
     } catch (error) {
@@ -331,15 +409,18 @@ export const useAppStore = create<AppState>((set, get) => ({
       analyzeError: undefined,
       probe: undefined,
     }));
-    await appApi.cancelProbe();
+    await cancelProbe();
   },
   clearProbe: () => set({ probe: undefined, analyzeError: undefined }),
   enqueue: async (request, startImmediately) => {
     const job = await appApi.enqueue(request, startImmediately);
     set((state) => ({
-      queue: mergeJob(state.queue, job),
+      queue: placeJob(state.queue, job, startImmediately),
       filter: state.filter === "all" ? "all" : "downloading",
+      picked: [],
+      pickAnchor: job.id,
       draftUrl: "",
+      wholePlaylist: false,
       probe: undefined,
       newDownloadOpen: false,
       inspector: { kind: "job", id: job.id },
@@ -358,7 +439,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   retry: async (jobId) => {
     const job = await appApi.retryJob(jobId);
     set((state) => ({
-      queue: mergeJob(state.queue, job),
+      queue: placeJob(state.queue, job, true),
       inspector:
         state.inspector?.kind === "job" && state.inspector.id === jobId
           ? { kind: "job", id: job.id }
@@ -373,35 +454,72 @@ export const useAppStore = create<AppState>((set, get) => ({
     const removable = jobs.filter((job) => !isRunning(job.status));
     if (removable.length === 0) return;
     const ids = removable.map((job) => job.id);
-    if (jobs.length === 1 && !hasDeletableFile(removable[0])) void get().removeJobs(ids);
+    if (jobs.length === 1 && !hasDeletableFile(removable[0]))
+      void attempt("Couldn't remove the download", () => get().removeJobs(ids));
     else set({ removing: { jobIds: ids, skipped: jobs.length - removable.length } });
   },
   cancelRemove: () => set({ removing: undefined }),
   removeJobs: async (jobIds, deleteFiles = false) => {
     const { queue, history } = get();
-    const results = await Promise.allSettled(
-      jobIds.map(async (jobId) => {
-        const job = findJob(queue, history, jobId);
-        if (deleteFiles && job && hasDeletableFile(job)) await appApi.trashJobOutput(jobId);
-        await Promise.all([
-          queue.some((item) => item.id === jobId) && appApi.removeQueueJob(jobId),
-          history.some((item) => item.id === jobId) && appApi.removeHistory(jobId),
-        ]);
+    const jobs = jobIds
+      .map((id) => findJob(queue, history, id))
+      .filter((job): job is DownloadJob => job !== undefined);
+    const leaving = jobs.filter((job) => !isRunning(job.status));
+    const started = jobs.filter((job) => isRunning(job.status));
+
+    const removeEntry = async (jobId: string) => {
+      // The queue refuses a download that has just started, so it goes first.
+      if (queue.some((item) => item.id === jobId)) await appApi.removeQueueJob(jobId);
+      if (history.some((item) => item.id === jobId)) await appApi.removeHistory(jobId);
+    };
+    const failures: Array<{ id: string; reason: unknown }> = [];
+    const removed = new Set<string>();
+    const settle = async (jobId: string, work: () => Promise<void>) => {
+      try {
+        await work();
+        removed.add(jobId);
+      } catch (reason) {
+        failures.push({ id: jobId, reason });
+      }
+    };
+
+    const files = deleteFiles ? removableFiles(leaving, queue, history).files : [];
+    const withFile = new Set(files.flat());
+    await Promise.all([
+      ...leaving
+        .filter((job) => !withFile.has(job.id))
+        .map((job) => settle(job.id, () => removeEntry(job.id))),
+      // The backend keeps a file while another entry uses it, so entries sharing one
+      // go first and the last of them takes the file along.
+      ...files.map(async (sharing) => {
+        const last = sharing[sharing.length - 1];
+        await Promise.all(
+          sharing.slice(0, -1).map((jobId) => settle(jobId, () => removeEntry(jobId))),
+        );
+        await settle(last, async () => {
+          const blocked = failures.find((failure) => sharing.includes(failure.id));
+          if (blocked) throw blocked.reason;
+          await appApi.trashJobOutput(last);
+          await removeEntry(last);
+        });
       }),
-    );
-    const failures = results.flatMap((result, index) =>
-      result.status === "rejected" ? [{ id: jobIds[index], reason: result.reason }] : [],
-    );
-    const failed = new Set(failures.map((failure) => failure.id));
-    const removed = new Set(jobIds.filter((id) => !failed.has(id)));
+    ]);
+
+    const failed = failures.map((failure) => failure.id);
     set((state) => ({
       queue: state.queue.filter((job) => !removed.has(job.id)),
       history: state.history.filter((job) => !removed.has(job.id)),
       picked: state.picked.filter((id) => !removed.has(id)),
       removing:
         state.removing && failures.length > 0
-          ? { jobIds: [...failed], skipped: 0 }
+          ? { jobIds: jobIds.filter((id) => failed.includes(id)), skipped: 0 }
           : undefined,
+      actionError:
+        started.length === 0
+          ? state.actionError
+          : started.length === 1
+            ? `"${jobTitle(started[0])}" has started, so it stays in the list.`
+            : `${started.length} downloads have started, so they stay in the list.`,
       inspector:
         state.inspector?.kind === "job" && removed.has(state.inspector.id)
           ? null
@@ -416,12 +534,27 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       queue: state.queue.filter((job) => job.status !== "completed"),
       history: state.history.filter((job) => job.status !== "completed"),
-      inspector: null,
+      inspector:
+        state.inspector &&
+        findJob(state.queue, state.history, state.inspector.id)?.status === "completed"
+          ? null
+          : state.inspector,
     }));
   },
   reorder: async (jobId, direction) => {
-    const queue = await appApi.reorderJob(jobId, direction);
-    set({ queue });
+    const reordered = await appApi.reorderJob(jobId, direction);
+    // Take the order from the backend but keep the copies events have brought here,
+    // which are at least as new, and jobs added since.
+    set(({ queue }) => {
+      const known = new Map(queue.map((job) => [job.id, job]));
+      const listed = new Set(reordered.map((job) => job.id));
+      return {
+        queue: [
+          ...reordered.map((job) => known.get(job.id) ?? job),
+          ...queue.filter((job) => !listed.has(job.id)),
+        ],
+      };
+    });
   },
   setPaused: async (paused) => {
     await appApi.setQueuePaused(paused);

@@ -8,7 +8,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useAppStore } from "../../app/store";
+import { attempt, useAppStore } from "../../app/store";
 import { Diagnostics } from "../../components/Diagnostics";
 import { InspectorFrame } from "../../components/InspectorFrame";
 import { StatusPill } from "../../components/StatusPill";
@@ -98,14 +98,18 @@ export function JobDetails({ jobId }: { jobId: string }) {
           <button
             type="button"
             className="button button--outline"
-            onClick={() => void appApi.revealJobOutput(job.id)}
+            onClick={() =>
+              void attempt("Couldn't show the file", () => appApi.revealJobOutput(job.id))
+            }
           >
             <FolderOpen aria-hidden="true" /> Show in folder
           </button>
           <button
             type="button"
             className="button button--primary"
-            onClick={() => void appApi.openJobOutput(job.id)}
+            onClick={() =>
+              void attempt("Couldn't open the file", () => appApi.openJobOutput(job.id))
+            }
           >
             <ExternalLink aria-hidden="true" /> Open file
           </button>
@@ -115,7 +119,7 @@ export function JobDetails({ jobId }: { jobId: string }) {
         <button
           type="button"
           className="button button--primary"
-          onClick={() => void retry(job.id)}
+          onClick={() => void attempt("Couldn't retry the download", () => retry(job.id))}
         >
           <RotateCcw aria-hidden="true" /> Retry
         </button>
@@ -124,7 +128,7 @@ export function JobDetails({ jobId }: { jobId: string }) {
         <button
           type="button"
           className="button button--outline"
-          onClick={() => void cancel(job.id)}
+          onClick={() => void attempt("Couldn't cancel the download", () => cancel(job.id))}
         >
           <X aria-hidden="true" /> Cancel download
         </button>
@@ -148,7 +152,11 @@ export function JobDetails({ jobId }: { jobId: string }) {
             className="icon-button icon-button--small"
             aria-label="Copy source link"
             title="Copy source link"
-            onClick={() => void navigator.clipboard.writeText(job.request.url)}
+            onClick={() =>
+              void attempt("Couldn't copy the link", () =>
+                navigator.clipboard.writeText(job.request.url),
+              )
+            }
           >
             <ClipboardCopy />
           </button>
@@ -232,14 +240,18 @@ export function JobDetails({ jobId }: { jobId: string }) {
             <button
               type="button"
               className="button button--ghost"
-              onClick={() => void reorder(job.id, "up")}
+              onClick={() =>
+                void attempt("Couldn't move the download", () => reorder(job.id, "up"))
+              }
             >
               <ChevronUp aria-hidden="true" /> Move up
             </button>
             <button
               type="button"
               className="button button--ghost"
-              onClick={() => void reorder(job.id, "down")}
+              onClick={() =>
+                void attempt("Couldn't move the download", () => reorder(job.id, "down"))
+              }
             >
               <ChevronDown aria-hidden="true" /> Move down
             </button>

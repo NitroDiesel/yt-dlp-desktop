@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -107,8 +107,16 @@ describe("NewDownloadDialog", () => {
       enqueue: vi.fn(),
       rememberDownloadDirectory: vi.fn(),
       draftUrl: "",
+      wholePlaylist: false,
     });
   });
+
+  /** Reads another link the way pasting it does, with `next` as the result. */
+  const readLink = (url: string, next: Partial<MediaProbe> = {}) =>
+    act(() => {
+      useAppStore.getState().setDraftUrl(url);
+      useAppStore.setState({ probe: { ...probe, url, ...next } });
+    });
 
   it("shows task-level choices and progressively reveals advanced settings", async () => {
     const user = userEvent.setup();
@@ -483,6 +491,125 @@ describe("NewDownloadDialog", () => {
 
     await user.click(screen.getByRole("radio", { name: "Whole playlist" }));
     expect(analyze).toHaveBeenLastCalledWith(link);
+  });
+
+  it("goes back to just the video when another link is pasted", async () => {
+    const user = userEvent.setup();
+    const analyze = vi.fn().mockResolvedValue(undefined);
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ analyze, enqueue, draftUrl: "https://youtube.com/watch?v=1&list=L" });
+    render(<NewDownloadDialog />);
+    await user.click(screen.getByRole("radio", { name: "Whole playlist" }));
+    expect(screen.getByRole("radio", { name: "Whole playlist" })).toBeChecked();
+
+    const next = "https://youtube.com/watch?v=2&list=M";
+    act(() => useAppStore.getState().openNewDownload(next));
+    act(() => useAppStore.setState({ probe: { ...probe, url: next } }));
+
+    expect(analyze).toHaveBeenLastCalledWith(next, true);
+    expect(screen.getByRole("radio", { name: "Just this video" })).toBeChecked();
+    await user.click(screen.getByRole("button", { name: "Download" }));
+    expect(enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({ options: expect.objectContaining({ noPlaylist: true }) }),
+      true,
+    );
+  });
+
+  it("drops exact streams and other choices made for the link before", async () => {
+    const user = userEvent.setup();
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const format = { extension: "mp4", height: 720, videoCodec: "avc1", audioCodec: "mp4a", hdr: false };
+    useAppStore.setState({
+      enqueue,
+      draftUrl: "https://e.com/A",
+      probe: { ...probe, formats: [{ ...format, formatId: "18" }] },
+    });
+    render(<NewDownloadDialog />);
+    await chooseOption(user, screen.getByLabelText("Quality"), "pick");
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    await user.type(screen.getByLabelText("Referer"), "https://e.com/page");
+    await user.click(screen.getByRole("switch", { name: "Video description (text)" }));
+
+    readLink("https://e.com/B", { formats: [{ ...format, formatId: "hls-1" }] });
+    expect(screen.getByLabelText("Quality")).toHaveAttribute("data-value", "best");
+    await user.click(screen.getByRole("button", { name: "Download" }));
+
+    const { options } = enqueue.mock.calls[0][0];
+    expect(options).toMatchObject({ mode: "video", writeDescription: true });
+    expect(options.customFormat).toBeUndefined();
+    expect(options.referer).toBeUndefined();
+  });
+
+  it("sends playlist filters only for playlists", async () => {
+    const user = userEvent.setup();
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    const link = "https://youtube.com/watch?v=1&list=L";
+    const analyze = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({
+      analyze,
+      enqueue,
+      draftUrl: link,
+      wholePlaylist: true,
+      probe: { ...probe, url: link, isPlaylist: true },
+    });
+    render(<NewDownloadDialog />);
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    await chooseOption(user, screen.getByLabelText(/Skip videos shorter than/), "180");
+    await user.type(screen.getByLabelText("Maximum number of items"), "20");
+    await chooseOption(user, screen.getByLabelText("File"), "index");
+
+    // The same link, now as one video.
+    await user.click(screen.getByRole("radio", { name: "Just this video" }));
+    act(() => useAppStore.setState({ probe: { ...probe, url: link } }));
+    await user.click(screen.getByRole("button", { name: "Download" }));
+
+    const request = enqueue.mock.calls[0][0];
+    expect(request.filenameTemplate).toBe(settings.filenameTemplate);
+    expect(request.options.minDurationSeconds).toBeUndefined();
+    expect(request.options.maxDownloads).toBeUndefined();
+  });
+
+  it("keeps a typed list of subtitle languages as written", async () => {
+    const user = userEvent.setup();
+    const enqueue = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ enqueue });
+    render(<NewDownloadDialog />);
+    await user.click(screen.getByRole("button", { name: "Advanced" }));
+    await user.click(screen.getByRole("switch", { name: "Download available subtitles" }));
+    const languages = screen.getByPlaceholderText(/^Languages/);
+    await user.type(languages, "en.*, ja,");
+    expect(languages).toHaveValue("en.*, ja,");
+    await user.tab();
+    expect(languages).toHaveValue("en.*, ja");
+
+    await user.click(screen.getByRole("button", { name: "Download" }));
+    expect(enqueue.mock.calls[0][0].options.subtitleLanguages).toEqual(["en.*", "ja"]);
+  });
+
+  it("loads nothing from the site while a proxy is set", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({
+      settings: { ...settings, proxy: "socks5://127.0.0.1:9050" },
+      probe: {
+        ...probe,
+        thumbnail: "https://i.example/abc.jpg",
+        preview: { url: "https://v.example/abc.mp4", hasAudio: true },
+      },
+    });
+    render(<NewDownloadDialog />);
+    await user.click(screen.getByRole("switch", { name: "Download only a selected timeframe" }));
+
+    expect(document.querySelector("img, video")).toBeNull();
+    expect(screen.getByText(/No preview while a proxy is set/)).toBeVisible();
+    expect(screen.getByLabelText("Clip start position")).toBeVisible();
+  });
+
+  it("follows a dialog the browser closed by itself", () => {
+    const { closeNewDownload } = useAppStore.getInitialState();
+    useAppStore.setState({ closeNewDownload, newDownloadOpen: true, draftUrl: "https://e.com/A" });
+    render(<NewDownloadDialog />);
+    fireEvent(screen.getByRole("dialog"), new Event("close"));
+    expect(useAppStore.getState()).toMatchObject({ newDownloadOpen: false, draftUrl: "" });
   });
 
   it("offers audio tracks and subtitle languages found in the video", async () => {

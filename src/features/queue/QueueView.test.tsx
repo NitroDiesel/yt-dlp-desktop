@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -54,6 +54,53 @@ describe("Selecting downloads in the list", () => {
     await user.click(screen.getByRole("button", { name: "Deselect" }));
     expect(useAppStore.getState().picked).toEqual([]);
     expect(screen.getByRole("button", { name: "Select all" })).toBeVisible();
+  });
+
+  it("acts only on picked rows the filter still shows", () => {
+    useAppStore.setState({
+      filter: "downloading",
+      queue: [download("a", "queued", 1), download("b", "queued", 2)],
+      history: [],
+    });
+    render(
+      <AppShell>
+        <QueueView />
+      </AppShell>,
+    );
+    act(() => useAppStore.getState().pickAll());
+    act(() => useAppStore.getState().updateJob(download("a", "completed", 1)));
+    expect(screen.getByRole("toolbar")).toHaveTextContent("1 selected");
+    expect(screen.getByRole("button", { name: /^Video b,/ })).toHaveAttribute("aria-pressed", "true");
+
+    // Only b is left, and it goes at once; a must not be asked about.
+    const removeJobs = vi.fn().mockResolvedValue(undefined);
+    useAppStore.setState({ removeJobs });
+    fireEvent.keyDown(window, { key: "Delete" });
+    expect(removeJobs).toHaveBeenCalledWith(["b"]);
+    expect(useAppStore.getState().removing).toBeUndefined();
+
+    // With no visible pick left, Escape closes the details instead.
+    act(() => {
+      useAppStore.setState({ inspector: { kind: "job", id: "a" } });
+      useAppStore.getState().updateJob(download("b", "completed", 2));
+    });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(useAppStore.getState().inspector).toBeNull();
+  });
+
+  it("shows why pausing the queue failed", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ setPaused: vi.fn().mockRejectedValue("Local data is locked") });
+    render(
+      <AppShell>
+        <QueueView />
+      </AppShell>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Pause queue" }));
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Couldn't pause the queue. Local data is locked.",
+    );
   });
 
   it("adds rows with Ctrl-click", async () => {

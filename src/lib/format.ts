@@ -26,6 +26,12 @@ export function formatEta(seconds?: number): string {
   return `${Math.ceil(seconds / 60)} min left`;
 }
 
+/** An error from the backend as a sentence, so it can stand beside another one. */
+export function asSentence(error: unknown): string {
+  const text = String(error).trim();
+  return /[.!?…]$/.test(text) ? text : `${text}.`;
+}
+
 export function hostname(url: string): string {
   try {
     return new URL(url).hostname.replace(/^www\./, "");

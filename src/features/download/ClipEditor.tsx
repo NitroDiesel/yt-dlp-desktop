@@ -115,7 +115,10 @@ function ClipPreview({
     if (!video.paused) return video.pause();
     const { start: from, end: to } = bounds.current;
     if (video.currentTime < from || video.currentTime >= to) seek(from);
-    void video.play().catch(() => setFailed(true));
+    void video.play().catch((error: unknown) => {
+      // Pausing before enough has loaded rejects play(); the site is not at fault.
+      if (!(error instanceof DOMException && error.name === "AbortError")) setFailed(true);
+    });
   }
 
   if (failed) {
@@ -154,6 +157,7 @@ export function ClipEditor({
   durationSeconds,
   disabledReason,
   preview,
+  previewNote,
   poster,
   onChange,
 }: {
@@ -161,6 +165,8 @@ export function ClipEditor({
   durationSeconds?: number;
   disabledReason?: string;
   preview?: MediaPreview;
+  /** Why the preview of a video that has one is left out. */
+  previewNote?: string;
   poster?: string;
   onChange: (value?: ClipDraft) => void;
 }) {
@@ -169,14 +175,38 @@ export function ClipEditor({
     ? validateClipDraft(value, durationSeconds)
     : undefined;
   const valid = validation?.kind === "valid" ? validation : undefined;
+  // A half-typed time keeps the last good selection on the track and in the
+  // preview, so the video isn't unloaded and loaded again while typing.
+  const [lastValid, setLastValid] = useState(valid);
+  if (
+    valid
+      ? valid.startSeconds !== lastValid?.startSeconds ||
+        valid.endSeconds !== lastValid.endSeconds
+      : !value && lastValid
+  )
+    setLastValid(valid);
+  const selection = valid ?? (value ? lastValid : undefined);
   const timeline =
-    valid && durationSeconds != null && durationSeconds > 0
+    selection && durationSeconds != null && durationSeconds > 0
       ? {
           duration: durationSeconds,
-          start: valid.startSeconds / durationSeconds,
-          end: valid.endSeconds / durationSeconds,
+          start: selection.startSeconds / durationSeconds,
+          end: selection.endSeconds / durationSeconds,
         }
       : undefined;
+
+  /** Moves one edge; a half-typed time goes back to the selection on the track. */
+  function moveEdge(edge: "start" | "end", seconds: number) {
+    if (!value || !selection) return;
+    const typed = valid
+      ? value
+      : {
+          ...value,
+          start: formatTimecode(selection.startSeconds),
+          end: formatTimecode(selection.endSeconds),
+        };
+    onChange({ ...typed, [edge]: formatTimecode(seconds) });
+  }
 
   function enable(checked: boolean) {
     if (!checked) return onChange(undefined);
@@ -197,18 +227,19 @@ export function ClipEditor({
 
       {value && (
         <div className="option-block__body clip">
-          {timeline && valid && preview && (
+          {!preview && previewNote && <p className="clip__preview-note">{previewNote}</p>}
+          {timeline && selection && preview && (
             <ClipPreview
               preview={preview}
               poster={poster}
-              start={valid.startSeconds}
-              end={valid.endSeconds}
+              start={selection.startSeconds}
+              end={selection.endSeconds}
               duration={timeline.duration}
               playheadRef={playheadRef}
             />
           )}
 
-          {timeline && valid && (
+          {timeline && selection && (
             <div className="clip__timeline">
               <div className="clip__track">
                 <span
@@ -231,18 +262,13 @@ export function ClipEditor({
                   min={0}
                   max={timeline.duration}
                   step={0.1}
-                  value={valid.startSeconds}
+                  value={selection.startSeconds}
                   aria-label="Clip start position"
                   onChange={(event) =>
-                    onChange({
-                      ...value,
-                      start: formatTimecode(
-                        Math.min(
-                          event.currentTarget.valueAsNumber,
-                          valid.endSeconds - 0.1,
-                        ),
-                      ),
-                    })
+                    moveEdge(
+                      "start",
+                      Math.min(event.currentTarget.valueAsNumber, selection.endSeconds - 0.1),
+                    )
                   }
                 />
                 <input
@@ -251,18 +277,13 @@ export function ClipEditor({
                   min={0}
                   max={timeline.duration}
                   step={0.1}
-                  value={valid.endSeconds}
+                  value={selection.endSeconds}
                   aria-label="Clip end position"
                   onChange={(event) =>
-                    onChange({
-                      ...value,
-                      end: formatTimecode(
-                        Math.max(
-                          event.currentTarget.valueAsNumber,
-                          valid.startSeconds + 0.1,
-                        ),
-                      ),
-                    })
+                    moveEdge(
+                      "end",
+                      Math.max(event.currentTarget.valueAsNumber, selection.startSeconds + 0.1),
+                    )
                   }
                 />
               </div>

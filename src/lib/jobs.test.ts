@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { DownloadJob, JobStatus } from "../types/contracts";
-import { countDownloads, linkFromText, mergeDownloads } from "./jobs";
+import { countDownloads, linkFromText, mergeDownloads, removableFiles } from "./jobs";
 
 function job(id: string, status: JobStatus, finishedAt?: string): DownloadJob {
   return {
@@ -50,7 +50,36 @@ describe("downloads list", () => {
       downloading: 2,
       completed: 1,
       stopped: 1,
+      failed: 1,
     });
+  });
+
+  it("counts only real failures as failed", () => {
+    const history = [job("a", "failed"), job("b", "cancelled"), job("c", "interrupted")];
+    expect(countDownloads([], history)).toMatchObject({ stopped: 3, failed: 1 });
+  });
+
+  it("lists each removable file once and keeps the ones other entries use", () => {
+    const at = (id: string, outputPath: string, isPlaylist = false): DownloadJob => {
+      const base = job(id, "completed");
+      return { ...base, outputPath, request: { ...base.request, isPlaylist } };
+    };
+    const a = at("a", "D:\\V\\one.mp4");
+    const b = at("b", "d:/v/ONE.mp4");
+    const mix = at("mix", "D:\\V\\one.mp4", true);
+    const other = at("other", "D:\\V\\two.mp4");
+
+    expect(removableFiles([a, b, other], [], [a, b, other])).toEqual({
+      files: [["a", "b"], ["other"]],
+      kept: 0,
+    });
+    expect(removableFiles([a], [], [a, b])).toEqual({ files: [], kept: 1 });
+    // Only the last entry deletes the file, so the playlist must not be last.
+    expect(removableFiles([a, mix], [], [a, mix])).toEqual({ files: [["mix", "a"]], kept: 0 });
+    // Case matters outside Windows.
+    const lower = at("lower", "/v/one.mp4");
+    const upper = at("upper", "/v/ONE.mp4");
+    expect(removableFiles([lower], [], [lower, upper])).toEqual({ files: [["lower"]], kept: 0 });
   });
 
   it("finds a link inside pasted text", () => {
