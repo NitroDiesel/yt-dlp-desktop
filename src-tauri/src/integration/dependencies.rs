@@ -71,7 +71,14 @@ impl DependencyManager {
                 .as_deref()
                 .is_none_or(|current| version_key(bundled_version) > version_key(current))
         {
-            tokio::fs::copy(&bundled, &managed).await?;
+            // Copy beside it, then rename: a half-copied engine must never become
+            // the managed one, which outranks the bundled build for every download.
+            let staged = self.engine_dir.join(format!("{name}.new"));
+            tokio::fs::copy(&bundled, &staged).await?;
+            if let Err(error) = tokio::fs::rename(&staged, &managed).await {
+                let _ = tokio::fs::remove_file(&staged).await;
+                return Err(error.into());
+            }
         }
         if !managed.is_file() {
             return Err(AppError::DependencyMissing("yt-dlp".into()));

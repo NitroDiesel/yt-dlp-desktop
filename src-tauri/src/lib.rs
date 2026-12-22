@@ -15,6 +15,15 @@ use tauri::{
 
 pub fn run() {
     tauri::Builder::default()
+        // A second copy would claim the same queued downloads and mark the running
+        // ones interrupted, so launching again focuses the open window instead.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         // Saved thumbnails, addressed by job ID: thumb://localhost/<id>
@@ -77,6 +86,14 @@ pub fn run() {
             commands::open_job_output,
             commands::reveal_job_output,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running yt-dlp Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building yt-dlp Desktop")
+        .run(|app, event| {
+            // Stop downloads and conversions so none outlive the window.
+            if let tauri::RunEvent::Exit = event
+                && let Some(service) = app.try_state::<Arc<application::AppService>>()
+            {
+                tauri::async_runtime::block_on(service.shutdown());
+            }
+        });
 }

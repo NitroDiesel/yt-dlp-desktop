@@ -63,6 +63,7 @@ pub async fn probe(
     let mut child = command
         .spawn()
         .map_err(|error| AppError::Process(error.to_string()))?;
+    crate::integration::process::tie_to_app(&child);
     let pid = child.id();
     let stdout = child.stdout.take().expect("piped probe stdout");
     let stderr = child.stderr.take().expect("piped probe stderr");

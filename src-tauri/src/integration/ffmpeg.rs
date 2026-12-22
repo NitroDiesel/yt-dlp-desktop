@@ -414,6 +414,7 @@ pub async fn run_hardware_conversion(
     let mut child = command
         .spawn()
         .map_err(|error| AppError::Process(error.to_string()))?;
+    crate::integration::process::tie_to_app(&child);
     let pid = child
         .id()
         .ok_or_else(|| AppError::Process("FFmpeg has no process identifier".into()))?;

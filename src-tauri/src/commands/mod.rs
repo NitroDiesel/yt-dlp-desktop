@@ -37,11 +37,12 @@ pub async fn enqueue_download(
     service: State<'_, Arc<AppService>>,
     request: DownloadRequest,
     start_immediately: bool,
+    title: Option<String>,
 ) -> AppResult<DownloadJob> {
     service
         .inner()
         .clone()
-        .enqueue(request, start_immediately)
+        .enqueue(request, start_immediately, title)
         .await
 }
 #[tauri::command]
@@ -60,7 +61,7 @@ pub async fn remove_queue_job(
     service: State<'_, Arc<AppService>>,
     job_id: String,
 ) -> AppResult<()> {
-    service.db.hide_job(&job_id).await
+    service.remove_from_queue(&job_id).await
 }
 #[tauri::command]
 pub async fn clear_completed_jobs(service: State<'_, Arc<AppService>>) -> AppResult<()> {
@@ -125,7 +126,7 @@ pub async fn check_app_update(
 }
 #[tauri::command]
 pub async fn install_app_update(service: State<'_, Arc<AppService>>) -> AppResult<()> {
-    service.install_app_update().await
+    service.inner().install_app_update().await
 }
 #[tauri::command]
 pub async fn remove_history_entry(
@@ -135,17 +136,25 @@ pub async fn remove_history_entry(
     service.db.remove_history(&job_id).await
 }
 /// Moves a completed download's file to the Recycle Bin or Trash before its entry
-/// is removed. A file that is already gone counts as done.
+/// is removed. A file that is already gone counts as done. A file another listed
+/// download also records is kept, so removing one entry never breaks the other.
 #[tauri::command]
 pub async fn trash_job_output(
     service: State<'_, Arc<AppService>>,
     job_id: String,
 ) -> AppResult<()> {
     let job = service.db.job(&job_id).await?;
-    match trashable_output(&job).await? {
-        Some(path) => platform::move_to_trash(path).await,
-        None => Ok(()),
+    let Some(path) = trashable_output(&job).await? else {
+        return Ok(());
+    };
+    if let Some(recorded) = job.output_path.as_deref()
+        && service.db.output_shared(&job.id, recorded).await?
+    {
+        return Err(AppError::Validation(
+            "Another download in the list uses this file. Remove both to delete it, or keep the file".into(),
+        ));
     }
+    platform::move_to_trash(path).await
 }
 #[tauri::command]
 pub async fn open_job_output(service: State<'_, Arc<AppService>>, job_id: String) -> AppResult<()> {
@@ -195,7 +204,14 @@ async fn trashable_output(job: &DownloadJob) -> AppResult<Option<PathBuf>> {
     }
     let output = recorded_output(job)?;
     if !tokio::fs::try_exists(&output).await.unwrap_or(false) {
-        return Ok(None);
+        // A missing file inside a reachable folder was deleted; an unreachable
+        // folder (an unplugged drive) says nothing about the file.
+        return match tokio::fs::metadata(&job.request.destination).await {
+            Ok(metadata) if metadata.is_dir() => Ok(None),
+            _ => Err(AppError::Validation(
+                "The download folder can't be reached. Check that its drive is connected".into(),
+            )),
+        };
     }
     validate_downloaded_file(&job.request.destination, &output)
         .await
@@ -264,6 +280,11 @@ mod tests {
 
         std::fs::remove_file(&file).unwrap();
         assert_eq!(trashable_output(&job).await.unwrap(), None);
+
+        // An unplugged drive must not count as "already deleted".
+        let unplugged = downloads.path().join("unplugged");
+        let unreachable = completed_job(&unplugged, &unplugged.join("video.mp4"));
+        assert!(trashable_output(&unreachable).await.is_err());
     }
 
     #[test]

@@ -1,5 +1,10 @@
 use serde::Serialize;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tauri::{AppHandle, Emitter};
+
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::{
     sync::Mutex,
@@ -21,6 +26,9 @@ struct AppUpdateProgress {
     downloaded: u64,
     total: Option<u64>,
 }
+
+const STALL_CHECK: Duration = Duration::from_secs(5);
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// New app releases from the signed `latest.json` on GitHub Releases. The
 /// update found by the last check waits here until the UI installs it.
@@ -68,23 +76,43 @@ impl AppUpdates {
             .ok_or_else(|| AppError::Validation("There is no update to install".into()))?;
         let mut downloaded = 0_u64;
         let mut last_emit: Option<Instant> = None;
-        update
-            .download_and_install(
-                |chunk, total| {
-                    downloaded += chunk as u64;
-                    let now = Instant::now();
-                    if last_emit.is_none_or(|last| now - last >= Duration::from_millis(250)) {
-                        last_emit = Some(now);
-                        let _ = app.emit(
-                            "app-update-progress",
-                            AppUpdateProgress { downloaded, total },
-                        );
+        // The package download has no timeout of its own, and no download can
+        // start while an update is pending, so a stalled connection must end it.
+        let last_chunk = Arc::new(std::sync::Mutex::new(Instant::now()));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (chunk_seen, download_done) = (last_chunk.clone(), finished.clone());
+        let install = update.download_and_install(
+            move |chunk, total| {
+                *chunk_seen.lock().unwrap_or_else(|error| error.into_inner()) = Instant::now();
+                downloaded += chunk as u64;
+                let now = Instant::now();
+                if last_emit.is_none_or(|last| now - last >= Duration::from_millis(250)) {
+                    last_emit = Some(now);
+                    let _ = app.emit(
+                        "app-update-progress",
+                        AppUpdateProgress { downloaded, total },
+                    );
+                }
+            },
+            move || download_done.store(true, Ordering::SeqCst),
+        );
+        tokio::pin!(install);
+        loop {
+            tokio::select! {
+                result = &mut install => {
+                    result.map_err(update_error)?;
+                    break;
+                }
+                _ = tokio::time::sleep(STALL_CHECK) => {
+                    let quiet = last_chunk.lock().unwrap_or_else(|error| error.into_inner()).elapsed();
+                    if !finished.load(Ordering::SeqCst) && quiet >= STALL_TIMEOUT {
+                        return Err(AppError::Process(
+                            "The update download stopped responding. Try again later".into(),
+                        ));
                     }
-                },
-                || {},
-            )
-            .await
-            .map_err(update_error)?;
+                }
+            }
+        }
         app.restart();
     }
 }

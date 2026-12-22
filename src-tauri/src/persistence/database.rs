@@ -38,15 +38,44 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Saved settings. A value this version can't read, for example after a
+    /// downgrade, is kept aside in `app_state` and the defaults are used, so the
+    /// app still opens.
     pub async fn settings(&self) -> AppResult<AppSettings> {
         let value =
             sqlx::query_scalar::<_, String>("SELECT value_json FROM settings WHERE singleton = 1")
                 .fetch_optional(&self.pool)
                 .await?;
-        match value {
-            Some(value) => Ok(serde_json::from_str(&value)?),
-            None => Ok(AppSettings::default()),
+        let Some(value) = value else {
+            return Ok(AppSettings::default());
+        };
+        match serde_json::from_str(&value) {
+            Ok(settings) => Ok(settings),
+            Err(error) => {
+                eprintln!("Saved settings are unreadable, so defaults are used: {error}");
+                self.set_state("unreadable_settings", &value).await?;
+                Ok(AppSettings::default())
+            }
         }
+    }
+
+    /// Small app-wide values that are not user settings, such as the paused queue.
+    pub async fn state(&self, key: &str) -> AppResult<Option<String>> {
+        Ok(
+            sqlx::query_scalar::<_, String>("SELECT value FROM app_state WHERE key=?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_state(&self, key: &str, value: &str) -> AppResult<()> {
+        sqlx::query("INSERT INTO app_state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(key)
+            .bind(value)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
@@ -62,21 +91,71 @@ impl Database {
         Ok(())
     }
 
-    pub async fn next_position(&self) -> AppResult<i64> {
-        Ok(sqlx::query_scalar::<_, i64>(
-            "SELECT COALESCE(MAX(queue_position), -1) + 1 FROM jobs WHERE in_queue=1",
-        )
-        .fetch_one(&self.pool)
-        .await?)
+    /// Startup housekeeping: deletes downloads that are in neither list (older
+    /// versions only hid them) and renumbers the queue so every entry has its own
+    /// position.
+    pub async fn tidy(&self) -> AppResult<()> {
+        let mut transaction = self.pool.begin().await?;
+        sqlx::query(DELETE_UNLISTED)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("UPDATE jobs SET queue_position=(SELECT ordered.position FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY queue_position, created_at) - 1 AS position FROM jobs WHERE in_queue=1) AS ordered WHERE ordered.id=jobs.id) WHERE in_queue=1")
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
-    pub async fn insert_job(&self, job: &DownloadJob, position: i64) -> AppResult<()> {
-        sqlx::query("INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,1)")
-            .bind(&job.id).bind(serde_json::to_string(&job.request)?).bind(&job.title).bind(job.status.as_str())
-            .bind(serde_json::to_string(&job.progress)?).bind(&job.created_at).bind(&job.started_at).bind(&job.finished_at)
-            .bind(&job.output_path).bind(&job.error_category).bind(&job.error_message).bind(serde_json::to_string(&job.diagnostics)?).bind(position)
-            .execute(&self.pool).await?;
+    /// Adds a download to the queue: before every other entry when `first`,
+    /// otherwise after them. The position is chosen inside the insert, so two
+    /// downloads never share one.
+    pub async fn insert_job(&self, job: &DownloadJob, first: bool) -> AppResult<()> {
+        let sql = if first { INSERT_FIRST } else { INSERT_LAST };
+        sqlx::query(sql)
+            .bind(&job.id)
+            .bind(serde_json::to_string(&job.request)?)
+            .bind(&job.title)
+            .bind(job.status.as_str())
+            .bind(serde_json::to_string(&job.progress)?)
+            .bind(&job.created_at)
+            .bind(&job.started_at)
+            .bind(&job.finished_at)
+            .bind(&job.output_path)
+            .bind(&job.error_category)
+            .bind(&job.error_message)
+            .bind(serde_json::to_string(&job.diagnostics)?)
+            .execute(&self.pool)
+            .await?;
         Ok(())
+    }
+
+    /// The next queued downloads in queue order, at most `limit`.
+    pub async fn next_queued(&self, limit: usize) -> AppResult<Vec<DownloadJob>> {
+        let rows = sqlx::query("SELECT * FROM jobs WHERE status='queued' AND in_queue=1 ORDER BY queue_position, created_at LIMIT ?")
+            .bind(limit as i64)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(readable_jobs(&rows))
+    }
+
+    /// Marks a queued download as started. False when it is no longer queued.
+    pub async fn claim(&self, id: &str, started_at: &str) -> AppResult<bool> {
+        let result = sqlx::query("UPDATE jobs SET status='downloading', started_at=?, revision=revision+1 WHERE id=? AND status='queued' AND in_queue=1")
+            .bind(started_at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Whether a listed download other than `id` records `path` as its file.
+    pub async fn output_shared(&self, id: &str, path: &str) -> AppResult<bool> {
+        let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM jobs WHERE id<>? AND output_path=? AND (in_queue=1 OR EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id))")
+            .bind(id)
+            .bind(path)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(count > 0)
     }
 
     pub async fn update_job(&self, job: &DownloadJob) -> AppResult<()> {
@@ -107,7 +186,7 @@ impl Database {
 
     async fn load_jobs(&self, sql: &'static str) -> AppResult<Vec<DownloadJob>> {
         let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
-        rows.iter().map(job_from_row).collect()
+        Ok(readable_jobs(&rows))
     }
 
     pub async fn job(&self, id: &str) -> AppResult<DownloadJob> {
@@ -119,9 +198,19 @@ impl Database {
         job_from_row(&row)
     }
 
-    pub async fn hide_job(&self, id: &str) -> AppResult<()> {
-        sqlx::query("UPDATE jobs SET in_queue=0 WHERE id=? AND status NOT IN ('analyzing','downloading','post_processing')").bind(id).execute(&self.pool).await?;
-        Ok(())
+    /// Takes a download off the queue list unless it is running. Returns false
+    /// when nothing matched. A download left in neither list is deleted.
+    pub async fn hide_job(&self, id: &str) -> AppResult<bool> {
+        let mut transaction = self.pool.begin().await?;
+        let result = sqlx::query("UPDATE jobs SET in_queue=0 WHERE id=? AND status NOT IN ('analyzing','downloading','post_processing')")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query(DELETE_UNLISTED)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Removes completed records from the downloads list. Media files are untouched;
@@ -136,38 +225,48 @@ impl Database {
         sqlx::query("UPDATE jobs SET in_queue=0 WHERE status='completed'")
             .execute(&mut *transaction)
             .await?;
+        sqlx::query(DELETE_UNLISTED)
+            .execute(&mut *transaction)
+            .await?;
         transaction.commit().await?;
         Ok(())
     }
 
+    /// Takes a download off the history list; one left in neither list is deleted.
     pub async fn remove_history(&self, id: &str) -> AppResult<()> {
+        let mut transaction = self.pool.begin().await?;
         sqlx::query("DELETE FROM history WHERE job_id=?")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *transaction)
             .await?;
+        sqlx::query(DELETE_UNLISTED)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
         Ok(())
     }
 
+    /// Swaps a queued download with its queued neighbour, in one transaction.
     pub async fn reorder(&self, id: &str, direction: &str) -> AppResult<()> {
+        let mut transaction = self.pool.begin().await?;
         let current = sqlx::query(
             "SELECT queue_position FROM jobs WHERE id=? AND status='queued' AND in_queue=1",
         )
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *transaction)
         .await?;
         let Some(current) = current else {
             return Ok(());
         };
         let current_pos: i64 = current.get("queue_position");
         let neighbor = if direction == "up" {
-            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position < ? ORDER BY queue_position DESC LIMIT 1").bind(current_pos).fetch_optional(&self.pool).await?
+            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position < ? ORDER BY queue_position DESC LIMIT 1").bind(current_pos).fetch_optional(&mut *transaction).await?
         } else {
-            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position > ? ORDER BY queue_position ASC LIMIT 1").bind(current_pos).fetch_optional(&self.pool).await?
+            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position > ? ORDER BY queue_position ASC LIMIT 1").bind(current_pos).fetch_optional(&mut *transaction).await?
         };
         if let Some(neighbor) = neighbor {
             let neighbor_id: String = neighbor.get("id");
             let neighbor_pos: i64 = neighbor.get("queue_position");
-            let mut transaction = self.pool.begin().await?;
             sqlx::query("UPDATE jobs SET queue_position=? WHERE id=?")
                 .bind(neighbor_pos)
                 .bind(id)
@@ -178,10 +277,35 @@ impl Database {
                 .bind(neighbor_id)
                 .execute(&mut *transaction)
                 .await?;
-            transaction.commit().await?;
         }
+        transaction.commit().await?;
         Ok(())
     }
+}
+
+/// Downloads in neither the queue list nor history. Running downloads are always
+/// listed, so deleting these never touches active work.
+const DELETE_UNLISTED: &str = "DELETE FROM jobs WHERE in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
+
+const INSERT_FIRST: &str = concat!(
+    "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MIN(queue_position), 1) - 1 FROM jobs WHERE in_queue=1),1)"
+);
+const INSERT_LAST: &str = concat!(
+    "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(queue_position), -1) + 1 FROM jobs WHERE in_queue=1),1)"
+);
+
+/// Rows this version can read. One unreadable record, for example after a
+/// downgrade, is skipped instead of keeping the app from opening.
+fn readable_jobs(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<DownloadJob> {
+    rows.iter()
+        .filter_map(|row| {
+            job_from_row(row)
+                .map_err(|error| eprintln!("Skipping an unreadable download record: {error}"))
+                .ok()
+        })
+        .collect()
 }
 
 fn job_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<DownloadJob> {
@@ -274,7 +398,7 @@ mod tests {
         let db = Database::connect(&directory.path().join("test.sqlite3"))
             .await
             .unwrap();
-        db.insert_job(&job(JobStatus::Downloading), 0)
+        db.insert_job(&job(JobStatus::Downloading), false)
             .await
             .unwrap();
         db.recover_interrupted().await.unwrap();
@@ -290,12 +414,12 @@ mod tests {
             .unwrap();
         let mut completed = job(JobStatus::Completed);
         completed.finished_at = Some(Utc::now().to_rfc3339());
-        db.insert_job(&completed, 0).await.unwrap();
+        db.insert_job(&completed, false).await.unwrap();
         db.update_job(&completed).await.unwrap();
         let mut failed = job(JobStatus::Failed);
         failed.id = "job-2".into();
         failed.finished_at = Some(Utc::now().to_rfc3339());
-        db.insert_job(&failed, 1).await.unwrap();
+        db.insert_job(&failed, false).await.unwrap();
         db.update_job(&failed).await.unwrap();
 
         db.clear_completed().await.unwrap();
@@ -328,5 +452,160 @@ mod tests {
         let reopened = Database::connect(&database_path).await.unwrap();
         let restored = reopened.settings().await.unwrap();
         assert_eq!(restored.last_download_directory.as_deref(), Some(recent));
+    }
+
+    async fn open() -> (tempfile::TempDir, Database) {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&directory.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        (directory, db)
+    }
+
+    fn queued(id: &str) -> DownloadJob {
+        DownloadJob {
+            id: id.into(),
+            ..job(JobStatus::Queued)
+        }
+    }
+
+    fn ids(jobs: &[DownloadJob]) -> Vec<&str> {
+        jobs.iter().map(|job| job.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn start_now_goes_first_and_every_position_is_unique() {
+        let (_directory, db) = open().await;
+        db.insert_job(&queued("a"), false).await.unwrap();
+        db.insert_job(&queued("b"), false).await.unwrap();
+        db.insert_job(&queued("now-1"), true).await.unwrap();
+        db.insert_job(&queued("now-2"), true).await.unwrap();
+        assert_eq!(
+            ids(&db.queue().await.unwrap()),
+            ["now-2", "now-1", "a", "b"]
+        );
+
+        // Two "start now" downloads used to share position -1 and couldn't be swapped.
+        db.reorder("now-2", "down").await.unwrap();
+        assert_eq!(
+            ids(&db.queue().await.unwrap()),
+            ["now-1", "now-2", "a", "b"]
+        );
+        db.reorder("now-2", "down").await.unwrap();
+        assert_eq!(
+            ids(&db.queue().await.unwrap()),
+            ["now-1", "a", "now-2", "b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn tidy_renumbers_shared_positions_and_deletes_unlisted_downloads() {
+        let (_directory, db) = open().await;
+        for id in ["x", "y", "gone"] {
+            db.insert_job(&queued(id), false).await.unwrap();
+        }
+        sqlx::query("UPDATE jobs SET queue_position=-1")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET in_queue=0 WHERE id='gone'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        db.tidy().await.unwrap();
+
+        assert!(matches!(db.job("gone").await, Err(AppError::NotFound)));
+        let positions: Vec<i64> =
+            sqlx::query_scalar("SELECT queue_position FROM jobs ORDER BY queue_position")
+                .fetch_all(&db.pool)
+                .await
+                .unwrap();
+        assert_eq!(positions, [0, 1]);
+        db.reorder("y", "up").await.unwrap();
+        assert_eq!(ids(&db.queue().await.unwrap()), ["y", "x"]);
+    }
+
+    #[tokio::test]
+    async fn removing_from_both_lists_deletes_the_record() {
+        let (_directory, db) = open().await;
+        let mut completed = job(JobStatus::Completed);
+        completed.finished_at = Some(Utc::now().to_rfc3339());
+        db.insert_job(&completed, false).await.unwrap();
+        db.update_job(&completed).await.unwrap();
+
+        assert!(db.hide_job("job-1").await.unwrap());
+        assert_eq!(db.history().await.unwrap().len(), 1);
+        db.remove_history("job-1").await.unwrap();
+        assert!(matches!(db.job("job-1").await, Err(AppError::NotFound)));
+
+        db.insert_job(&queued("waiting"), false).await.unwrap();
+        assert!(db.hide_job("waiting").await.unwrap());
+        assert!(matches!(db.job("waiting").await, Err(AppError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn running_downloads_are_neither_hidden_nor_claimed_twice() {
+        let (_directory, db) = open().await;
+        db.insert_job(&queued("a"), false).await.unwrap();
+        db.insert_job(&queued("b"), false).await.unwrap();
+
+        assert_eq!(ids(&db.next_queued(1).await.unwrap()), ["a"]);
+        assert!(db.claim("a", "2026-12-22T00:00:00Z").await.unwrap());
+        assert!(!db.claim("a", "2026-12-22T00:00:00Z").await.unwrap());
+        assert_eq!(db.job("a").await.unwrap().status, JobStatus::Downloading);
+        assert_eq!(ids(&db.next_queued(5).await.unwrap()), ["b"]);
+
+        assert!(!db.hide_job("a").await.unwrap());
+        assert_eq!(db.queue().await.unwrap().len(), 2);
+        assert!(!db.hide_job("missing").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn unreadable_records_and_settings_do_not_stop_the_app() {
+        let (_directory, db) = open().await;
+        db.insert_job(&queued("good"), false).await.unwrap();
+        db.insert_job(&queued("bad"), false).await.unwrap();
+        sqlx::query("UPDATE jobs SET request_json='{' WHERE id='bad'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(ids(&db.queue().await.unwrap()), ["good"]);
+
+        sqlx::query("INSERT INTO settings(singleton,value_json,schema_version,updated_at) VALUES(1,'{\"accent\":42}',1,'now')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let settings = db.settings().await.unwrap();
+        assert_eq!(settings.accent, AppSettings::default().accent);
+        assert_eq!(
+            db.state("unreadable_settings").await.unwrap().as_deref(),
+            Some("{\"accent\":42}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_file_recorded_by_another_listed_download_is_shared() {
+        let (_directory, db) = open().await;
+        for id in ["first", "second"] {
+            let mut done = job(JobStatus::Completed);
+            done.id = id.into();
+            done.output_path = Some("/downloads/video.mp4".into());
+            done.finished_at = Some(Utc::now().to_rfc3339());
+            db.insert_job(&done, false).await.unwrap();
+            db.update_job(&done).await.unwrap();
+        }
+        assert!(
+            db.output_shared("first", "/downloads/video.mp4")
+                .await
+                .unwrap()
+        );
+        db.hide_job("second").await.unwrap();
+        db.remove_history("second").await.unwrap();
+        assert!(
+            !db.output_shared("first", "/downloads/video.mp4")
+                .await
+                .unwrap()
+        );
     }
 }
