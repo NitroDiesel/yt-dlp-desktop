@@ -51,6 +51,7 @@ pub async fn run_download(
     let mut child = command
         .spawn()
         .map_err(|e| AppError::Process(e.to_string()))?;
+    crate::integration::process::tie_to_app(&child);
     let pid = child.id().ok_or_else(|| {
         AppError::Process("The download process has no process identifier".into())
     })?;

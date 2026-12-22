@@ -14,8 +14,9 @@ export const appApi = {
   analyze: (url: string, noPlaylist = false) =>
     invoke<MediaProbe>("probe_media", { url, noPlaylist }),
   cancelProbe: () => invoke<void>("cancel_probe"),
-  enqueue: (request: DownloadRequest, startImmediately: boolean) =>
-    invoke<DownloadJob>("enqueue_download", { request, startImmediately }),
+  /** `title` is the analyzed title, shown until yt-dlp reports the file name. */
+  enqueue: (request: DownloadRequest, startImmediately: boolean, title?: string) =>
+    invoke<DownloadJob>("enqueue_download", { request, startImmediately, title }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<DownloadJob>("retry_job", { jobId }),
   removeQueueJob: (jobId: string) =>

@@ -1,3 +1,6 @@
+// The fake engine is a binary built only with this feature, so installers never ship it.
+#![cfg(feature = "test-fixtures")]
+
 use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use tokio_util::sync::CancellationToken;

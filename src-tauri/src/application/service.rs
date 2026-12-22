@@ -5,7 +5,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -43,9 +43,17 @@ pub struct AppService {
     settings: RwLock<AppSettings>,
     app: AppHandle,
     queue_paused: AtomicBool,
+    /// Set while an app update downloads and installs, and when the app exits:
+    /// no queued download may start then.
+    updating: AtomicBool,
+    shutting_down: AtomicBool,
     running: Mutex<HashMap<String, CancellationToken>>,
+    /// Held while downloads start, are cancelled, or are removed, so those never
+    /// interleave.
     scheduler: Mutex<()>,
-    probe_cancel: Mutex<Option<CancellationToken>>,
+    /// The running analysis, tagged so a superseded one never clears its successor.
+    probe_cancel: Mutex<Option<(u64, CancellationToken)>>,
+    probe_generation: AtomicU64,
     /// Tool version checks spawn processes; they run once and on explicit refresh.
     dependency_cache: RwLock<Option<Vec<DependencyInfo>>>,
     /// GPU detection runs several test encodes, so it is cached per FFmpeg binary
@@ -113,6 +121,8 @@ impl AppService {
     pub async fn new(app: AppHandle, data_dir: PathBuf) -> AppResult<Arc<Self>> {
         let db = Database::connect(&data_dir.join("workspace.sqlite3")).await?;
         db.recover_interrupted().await?;
+        db.tidy().await?;
+        let queue_paused = db.state(QUEUE_PAUSED).await?.as_deref() == Some("true");
         let mut settings = db.settings().await?;
         if restore_last_download_directory(&mut settings).await {
             db.save_settings(&settings).await?;
@@ -129,10 +139,13 @@ impl AppService {
             dependencies: DependencyManager::new(bundled_dir, data_dir.join("engine")),
             settings: RwLock::new(settings),
             app,
-            queue_paused: AtomicBool::new(false),
+            queue_paused: AtomicBool::new(queue_paused),
+            updating: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             running: Mutex::new(HashMap::new()),
             scheduler: Mutex::new(()),
             probe_cancel: Mutex::new(None),
+            probe_generation: AtomicU64::new(0),
             dependency_cache: RwLock::new(None),
             hardware_cache: RwLock::new(None),
             hardware_probe: Mutex::new(()),
@@ -264,14 +277,43 @@ impl AppService {
     }
 
     /// Installs the update found by the last check and restarts. Refused while a
-    /// download runs; waiting downloads stay queued and resume after the restart.
-    pub async fn install_app_update(&self) -> AppResult<()> {
-        if !self.running.lock().await.is_empty() {
-            return Err(AppError::Validation(
-                "Wait for the current downloads to finish, then update".into(),
-            ));
+    /// download runs. Until the update finishes or fails no download starts;
+    /// waiting downloads stay queued and resume after the restart.
+    pub async fn install_app_update(self: &Arc<Self>) -> AppResult<()> {
+        {
+            let _guard = self.scheduler.lock().await;
+            if !self.running.lock().await.is_empty() {
+                return Err(AppError::Validation(
+                    "Wait for the current downloads to finish, then update".into(),
+                ));
+            }
+            self.updating.store(true, Ordering::SeqCst);
         }
-        self.updates.install(&self.app).await
+        // Returns only when the update failed; a successful one restarts the app.
+        let result = self.updates.install(&self.app).await;
+        self.updating.store(false, Ordering::SeqCst);
+        let _ = self.clone().schedule().await;
+        result
+    }
+
+    /// Stops every download before the app exits, so no yt-dlp or FFmpeg process
+    /// outlives it. Stopped downloads are recorded as interrupted, as after a
+    /// crash, and waiting ones stay queued for the next launch.
+    pub async fn shutdown(&self) {
+        {
+            let _guard = self.scheduler.lock().await;
+            self.shutting_down.store(true, Ordering::SeqCst);
+            for token in self.running.lock().await.values() {
+                token.cancel();
+            }
+        }
+        if let Some((_, token)) = self.probe_cancel.lock().await.take() {
+            token.cancel();
+        }
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        while !self.running.lock().await.is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub async fn probe_media(&self, url: String, no_playlist: bool) -> AppResult<MediaProbe> {
@@ -282,9 +324,10 @@ impl AppService {
             )
         })?;
         let token = CancellationToken::new();
+        let generation = self.probe_generation.fetch_add(1, Ordering::SeqCst);
         {
             let mut current = self.probe_cancel.lock().await;
-            if let Some(previous) = current.replace(token.clone()) {
+            if let Some((_, previous)) = current.replace((generation, token.clone())) {
                 previous.cancel();
             }
         }
@@ -298,19 +341,25 @@ impl AppService {
             token,
         )
         .await;
-        self.probe_cancel.lock().await.take();
+        let mut current = self.probe_cancel.lock().await;
+        if current.as_ref().is_some_and(|(id, _)| *id == generation) {
+            current.take();
+        }
         result
     }
     pub async fn cancel_probe(&self) {
-        if let Some(token) = self.probe_cancel.lock().await.take() {
+        if let Some((_, token)) = self.probe_cancel.lock().await.take() {
             token.cancel();
         }
     }
 
+    /// Adds a download. `title` is the analyzed title, shown until yt-dlp reports
+    /// the file's own.
     pub async fn enqueue(
         self: &Arc<Self>,
         mut request: DownloadRequest,
         start_immediately: bool,
+        title: Option<String>,
     ) -> AppResult<DownloadJob> {
         // Only shown as an image; anything but a plain https link is dropped.
         request.thumbnail = request
@@ -367,7 +416,7 @@ impl AppService {
         let job = DownloadJob {
             id: Uuid::new_v4().to_string(),
             request,
-            title: None,
+            title: clean_title(title),
             status: JobStatus::Queued,
             progress: DownloadProgress::default(),
             created_at: Utc::now().to_rfc3339(),
@@ -378,12 +427,7 @@ impl AppService {
             error_message: None,
             diagnostics: vec![],
         };
-        let position = if start_immediately {
-            -1
-        } else {
-            self.db.next_position().await?
-        };
-        self.db.insert_job(&job, position).await?;
+        self.db.insert_job(&job, start_immediately).await?;
         if let Some(url) = job.request.thumbnail.clone() {
             let service = self.clone();
             let job_id = job.id.clone();
@@ -402,7 +446,10 @@ impl AppService {
     fn schedule(self: Arc<Self>) -> Pin<Box<dyn Future<Output = AppResult<()>> + Send>> {
         Box::pin(async move {
             let _guard = self.scheduler.lock().await;
-            if self.queue_paused.load(Ordering::SeqCst) {
+            if self.queue_paused.load(Ordering::SeqCst)
+                || self.updating.load(Ordering::SeqCst)
+                || self.shutting_down.load(Ordering::SeqCst)
+            {
                 return Ok(());
             }
             let concurrency = self.settings.read().await.queue_concurrency.clamp(1, 4) as usize;
@@ -411,23 +458,21 @@ impl AppService {
                 return Ok(());
             }
             let slots = concurrency - running_count;
-            let jobs = self
-                .db
-                .queue()
-                .await?
-                .into_iter()
-                .filter(|job| job.status == JobStatus::Queued)
-                .take(slots)
-                .collect::<Vec<_>>();
-            for mut job in jobs {
+            for mut job in self.db.next_queued(slots).await? {
+                let started_at = Utc::now().to_rfc3339();
+                if !self.db.claim(&job.id, &started_at).await? {
+                    continue;
+                }
                 job.status = JobStatus::Downloading;
-                job.started_at = Some(Utc::now().to_rfc3339());
-                self.db.update_job(&job).await?;
+                job.started_at = Some(started_at);
                 let token = CancellationToken::new();
                 self.running
                     .lock()
                     .await
                     .insert(job.id.clone(), token.clone());
+                // Without this the row reads "Waiting", and offers Remove, until
+                // yt-dlp prints its first progress.
+                let _ = self.app.emit("download-job-changed", &job);
                 let service = self.clone();
                 tokio::spawn(async move {
                     service.run_job(job, token).await;
@@ -607,6 +652,7 @@ impl AppService {
                 } else {
                     job.status = JobStatus::Completed;
                     job.progress.percent = Some(100.0);
+                    record_final_size(&mut job).await;
                 }
             }
             Err(error) => {
@@ -627,13 +673,34 @@ impl AppService {
                 job.error_message = Some(error.to_string());
             }
         }
-        let _ = self.db.update_job(&job).await;
+        if job.status == JobStatus::Cancelled && self.shutting_down.load(Ordering::SeqCst) {
+            job.status = JobStatus::Interrupted;
+            job.error_category = Some("interrupted".into());
+            job.error_message = Some("The app closed before this job finished".into());
+        }
+        self.persist_final(&job).await;
         let _ = self.app.emit("download-job-changed", &job);
         self.running.lock().await.remove(&job.id);
         let _ = self.clone().schedule().await;
     }
 
+    /// A finished state that never reaches SQLite turns into "interrupted" at the
+    /// next launch, so a busy or briefly full disk gets a few retries.
+    async fn persist_final(&self, job: &DownloadJob) {
+        for attempt in 1..=3 {
+            match self.db.update_job(job).await {
+                Ok(()) => return,
+                Err(error) if attempt == 3 => {
+                    eprintln!("Could not save the result of download {}: {error}", job.id);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+
     pub async fn cancel_job(&self, id: &str) -> AppResult<()> {
+        // A queued download can't start between the check and the write below.
+        let _guard = self.scheduler.lock().await;
         if let Some(token) = self.running.lock().await.get(id) {
             token.cancel();
             return Ok(());
@@ -657,9 +724,31 @@ impl AppService {
                 "Only stopped or failed jobs can be retried".into(),
             ));
         }
-        self.enqueue(original.request, true).await
+        self.enqueue(original.request, true, original.title).await
     }
+
+    /// Takes a download off the queue list. A running one must be stopped first;
+    /// one that is already gone counts as removed.
+    pub async fn remove_from_queue(&self, id: &str) -> AppResult<()> {
+        let _guard = self.scheduler.lock().await;
+        if self.db.hide_job(id).await? {
+            return Ok(());
+        }
+        match self.db.job(id).await {
+            Ok(_) => Err(AppError::Validation(
+                "This download is running. Stop it before removing it".into(),
+            )),
+            Err(AppError::NotFound) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Pausing is saved, so a restart, including one for an app update, never
+    /// starts downloads the user paused.
     pub async fn set_paused(self: &Arc<Self>, paused: bool) -> AppResult<()> {
+        self.db
+            .set_state(QUEUE_PAUSED, if paused { "true" } else { "false" })
+            .await?;
         self.queue_paused.store(paused, Ordering::SeqCst);
         if !paused {
             self.clone().schedule().await?
@@ -780,6 +869,33 @@ async fn cached_or_load<T: Clone>(
     let value = load.await;
     *cache.write().await = Some(value.clone());
     value
+}
+
+const QUEUE_PAUSED: &str = "queue_paused";
+
+/// How long exiting waits for stopped downloads to record their state.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// The analyzed title, trimmed and bounded, or None when blank.
+fn clean_title(title: Option<String>) -> Option<String> {
+    let title = title?;
+    let title = title.trim();
+    (!title.is_empty()).then(|| title.chars().take(300).collect())
+}
+
+/// The finished file's size. yt-dlp's last progress line describes only the last
+/// stream it fetched, often the audio. A playlist records one file of many, so
+/// its progress is left as reported.
+async fn record_final_size(job: &mut DownloadJob) {
+    if job.request.is_playlist {
+        return;
+    }
+    if let Some(path) = job.output_path.as_deref()
+        && let Ok(metadata) = tokio::fs::metadata(path).await
+    {
+        job.progress.downloaded_bytes = Some(metadata.len());
+        job.progress.total_bytes = Some(metadata.len());
+    }
 }
 
 fn push_diagnostic(job: &mut DownloadJob, line: String) {
@@ -998,7 +1114,7 @@ async fn restore_last_download_directory(settings: &mut AppSettings) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, cached_or_load,
+        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, cached_or_load, clean_title,
         restore_last_download_directory, validate_downloaded_file, validate_settings,
     };
     use crate::domain::{AppSettings, JobStatus};
@@ -1120,5 +1236,19 @@ mod tests {
         assert!(restore_last_download_directory(&mut settings).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
         assert!(settings.legacy_recent_download_directories.is_empty());
+    }
+
+    #[test]
+    fn the_analyzed_title_is_trimmed_bounded_and_dropped_when_blank() {
+        assert_eq!(
+            clean_title(Some("  A video  ".into())).as_deref(),
+            Some("A video")
+        );
+        assert_eq!(clean_title(Some("   ".into())), None);
+        assert_eq!(clean_title(None), None);
+        assert_eq!(
+            clean_title(Some("é".repeat(400))).unwrap().chars().count(),
+            300
+        );
     }
 }

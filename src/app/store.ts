@@ -413,7 +413,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   clearProbe: () => set({ probe: undefined, analyzeError: undefined }),
   enqueue: async (request, startImmediately) => {
-    const job = await appApi.enqueue(request, startImmediately);
+    const job = await appApi.enqueue(request, startImmediately, get().probe?.title);
     set((state) => ({
       queue: placeJob(state.queue, job, startImmediately),
       filter: state.filter === "all" ? "all" : "downloading",
