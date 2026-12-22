@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::{
     domain::DownloadProgress,
@@ -26,8 +26,11 @@ struct Record {
     v: u8,
     kind: String,
     status: Option<String>,
+    #[serde(default, deserialize_with = "whole_number")]
     downloaded_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "whole_number")]
     total_bytes: Option<u64>,
+    #[serde(default, deserialize_with = "whole_number")]
     total_bytes_estimate: Option<u64>,
     speed: Option<f64>,
     eta: Option<f64>,
@@ -37,6 +40,29 @@ struct Record {
     postprocessor: Option<String>,
     filepath: Option<String>,
     title: Option<String>,
+}
+
+/// Plain words for yt-dlp's post-processor names, shown as the current step.
+fn stage_label(postprocessor: &str) -> &'static str {
+    match postprocessor {
+        "Merger" => "Merging video and audio",
+        "ExtractAudio" => "Converting audio",
+        "VideoRemuxer" | "VideoConvertor" => "Changing the file format",
+        "Metadata" => "Adding metadata",
+        "EmbedThumbnail" | "ThumbnailsConvertor" => "Adding the thumbnail",
+        "EmbedSubtitle" | "SubtitlesConvertor" => "Adding subtitles",
+        "SponsorBlock" | "ModifyChapters" | "SplitChapters" => "Editing chapters",
+        "MoveFiles" => "Finishing",
+        _ => "Processing media",
+    }
+}
+
+/// yt-dlp estimates sizes as fractions, for example for segmented streams.
+fn whole_number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    let value = Option::<f64>::deserialize(deserializer)?;
+    Ok(value
+        .filter(|value| *value >= 0.0)
+        .map(|value| value as u64))
 }
 
 pub fn parse_protocol_line(line: &str) -> AppResult<Option<ProtocolEvent>> {
@@ -76,10 +102,7 @@ pub fn parse_protocol_line(line: &str) -> AppResult<Option<ProtocolEvent>> {
             })))
         }
         "postprocess" => Ok(Some(ProtocolEvent::PostProcess {
-            stage: record
-                .postprocessor
-                .or(record.status)
-                .unwrap_or_else(|| "Post-processing".into()),
+            stage: stage_label(record.postprocessor.as_deref().unwrap_or_default()).into(),
             filename: record.filename,
         })),
         "after_move" => record
@@ -105,6 +128,15 @@ mod tests {
         };
         assert_eq!(progress.percent, Some(50.0));
         assert_eq!(progress.filename.as_deref(), Some("café.mp4"));
+    }
+    #[test]
+    fn accepts_fractional_size_estimates() {
+        let line = r#"__YTDLP_GUI__{"v":1,"kind":"download","status":"downloading","downloadedBytes":1024,"totalBytes":null,"totalBytesEstimate":4096.75,"eta":1.5}"#;
+        let Some(ProtocolEvent::Download(progress)) = parse_protocol_line(line).unwrap() else {
+            panic!()
+        };
+        assert_eq!(progress.total_bytes, Some(4096));
+        assert_eq!(progress.percent, Some(25.0));
     }
     #[test]
     fn ignores_human_output() {

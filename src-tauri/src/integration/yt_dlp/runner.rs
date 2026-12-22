@@ -1,21 +1,35 @@
-use std::{ffi::OsString, path::Path, process::Stdio, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex, MutexGuard},
+};
 
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::Mutex,
-    time::{Duration, sleep},
+    time::{Duration, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     domain::DownloadProgress,
     error::{AppError, AppResult},
-    integration::process::{configure_grouped_background_process, terminate_process_tree},
+    integration::{
+        child_output::{drain, read_lines},
+        process::{configure_grouped_background_process, terminate_process_tree},
+    },
 };
 
-use super::parser::{ProtocolEvent, parse_protocol_line};
-use super::probe::redact;
+use super::{
+    args::DownloadPlan,
+    parser::{ProtocolEvent, parse_protocol_line},
+    probe::redact,
+    staging::StagingFolder,
+};
+
+/// yt-dlp's exit code for "stopped because --max-downloads was reached".
+const MAX_DOWNLOADS_REACHED: i32 = 101;
+const MAX_DIAGNOSTIC_LINES: usize = 250;
+const MAX_DIAGNOSTIC_CHARS: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub enum RunnerEvent {
@@ -29,6 +43,9 @@ pub enum RunnerEvent {
 pub struct RunnerOutcome {
     pub cancelled: bool,
     pub output_path: Option<String>,
+    /// True when this job downloaded `output_path`. False when yt-dlp reported a
+    /// file that was already there, which happens only for playlist items.
+    pub output_created: bool,
     pub title: Option<String>,
     pub diagnostics: Vec<String>,
     pub error: Option<String>,
@@ -36,13 +53,40 @@ pub struct RunnerOutcome {
 
 pub async fn run_download(
     executable: &Path,
-    args: Vec<OsString>,
+    plan: impl Into<DownloadPlan>,
     cancel: CancellationToken,
     events: tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
 ) -> AppResult<RunnerOutcome> {
+    let plan = plan.into();
+    let log = Arc::new(Log {
+        state: Mutex::default(),
+        events,
+        staged: plan.staging.is_some(),
+    });
+    let staging = match (&plan.destination, plan.staging) {
+        (Some(destination), Some(options)) => {
+            match StagingFolder::claim(destination, options).await {
+                Ok(folder) => Some(folder),
+                Err(error) => {
+                    log.diagnostic(&format!(
+                        "The download could not start in the destination: {error}"
+                    ));
+                    return Ok(log.outcome(false, Some(file_error_category(&error))));
+                }
+            }
+        }
+        _ => None,
+    };
     let mut command = Command::new(executable);
+    if let Some(folder) = staging
+        .as_ref()
+        .map(StagingFolder::path)
+        .or(plan.destination.as_deref())
+    {
+        command.arg("-P").arg(folder);
+    }
     command
-        .args(args)
+        .args(plan.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -63,90 +107,156 @@ pub async fn run_download(
         .stderr
         .take()
         .ok_or_else(|| AppError::Process("yt-dlp stderr is unavailable".into()))?;
-    let state = Arc::new(Mutex::new(OutcomeState::default()));
-    let stdout_state = state.clone();
-    let stdout_events = events.clone();
-    let stdout_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            match parse_protocol_line(&line) {
-                Ok(Some(ProtocolEvent::Download(progress))) => {
-                    let _ = stdout_events.send(RunnerEvent::Progress(progress));
+    let stdout_log = log.clone();
+    let stdout_task = tokio::spawn(read_lines(stdout, move |line| stdout_log.line(&line)));
+    let stderr_log = log.clone();
+    let stderr_task = tokio::spawn(read_lines(stderr, move |line| stderr_log.line(&line)));
+    let status = tokio::select! {
+        status = child.wait() => Some(status?),
+        _ = cancel.cancelled() => {
+            terminate_process_tree(pid, true).await;
+            if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                terminate_process_tree(pid, false).await;
+                let _ = child.wait().await;
+            }
+            None
+        }
+    };
+    drain(pid, stdout_task).await;
+    drain(pid, stderr_task).await;
+
+    let Some(status) = status else {
+        if let Some(folder) = &staging {
+            folder.remove_if_empty().await;
+        }
+        return Ok(log.outcome(true, None));
+    };
+    let reported = log.lock().outputs.clone();
+    let complete = status.success()
+        || (plan.max_downloads
+            && status.code() == Some(MAX_DOWNLOADS_REACHED)
+            && !reported.is_empty());
+    let mut error = (!complete).then(|| classify_error(&log.lock().diagnostics));
+    if let Some(folder) = &staging {
+        if complete || !reported.is_empty() {
+            match folder.publish(&reported, complete).await {
+                Ok(Some(path)) => log.published(path),
+                Ok(None) => {}
+                Err(problem) => {
+                    log.diagnostic(&format!(
+                        "The finished download could not be moved into the destination: {problem}"
+                    ));
+                    error = Some(file_error_category(&problem));
                 }
-                Ok(Some(ProtocolEvent::PostProcess { stage, .. })) => {
-                    let _ = stdout_events.send(RunnerEvent::PostProcess(stage));
-                }
-                Ok(Some(ProtocolEvent::AfterMove { filepath, title })) => {
-                    let mut guard = stdout_state.lock().await;
-                    guard.output_path = Some(filepath.clone());
-                    guard.title = title.clone();
-                    let _ = stdout_events.send(RunnerEvent::Output {
+            }
+        } else {
+            folder.remove_if_empty().await;
+        }
+    }
+    Ok(log.outcome(false, error))
+}
+
+/// What the child reported so far, shared by the stdout and stderr readers.
+struct Log {
+    state: Mutex<LogState>,
+    events: tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
+    /// Reported files are still in the staging folder, so they are announced
+    /// only once they have been moved.
+    staged: bool,
+}
+
+#[derive(Default)]
+struct LogState {
+    /// Files as yt-dlp reported them.
+    outputs: Vec<String>,
+    output_path: Option<String>,
+    output_created: bool,
+    /// Bytes arrived since the previous reported file.
+    transferred: bool,
+    title: Option<String>,
+    diagnostics: Vec<String>,
+}
+
+impl Log {
+    fn lock(&self) -> MutexGuard<'_, LogState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Handles a line from either pipe: yt-dlp writes download progress to stdout
+    /// but post-processing progress to stderr.
+    fn line(&self, line: &str) {
+        match parse_protocol_line(line) {
+            Ok(Some(ProtocolEvent::Download(progress))) => {
+                // A file that already exists is reported as finished without a
+                // downloaded size.
+                self.lock().transferred |= progress.downloaded_bytes.is_some();
+                let _ = self.events.send(RunnerEvent::Progress(progress));
+            }
+            Ok(Some(ProtocolEvent::PostProcess { stage, .. })) => {
+                let _ = self.events.send(RunnerEvent::PostProcess(stage));
+            }
+            Ok(Some(ProtocolEvent::AfterMove { filepath, title })) => {
+                let mut state = self.lock();
+                state.outputs.push(filepath.clone());
+                state.title = title.clone();
+                if !self.staged {
+                    state.output_path = Some(filepath.clone());
+                    state.output_created = std::mem::take(&mut state.transferred);
+                    let _ = self.events.send(RunnerEvent::Output {
                         path: filepath,
                         title,
                     });
                 }
-                Ok(None) => push_diagnostic(&stdout_state, &stdout_events, line).await,
-                Err(error) => {
-                    push_diagnostic(
-                        &stdout_state,
-                        &stdout_events,
-                        format!("Progress record ignored: {error}"),
-                    )
-                    .await
-                }
             }
+            Ok(None) => self.diagnostic(line),
+            Err(error) => self.diagnostic(&format!("Progress record ignored: {error}")),
         }
-    });
-    let stderr_state = state.clone();
-    let stderr_events = events.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            push_diagnostic(&stderr_state, &stderr_events, redact(&line)).await;
+    }
+
+    /// The only way into the stored diagnostics, so nothing skips redaction.
+    fn diagnostic(&self, line: &str) {
+        let line: String = redact(line).chars().take(MAX_DIAGNOSTIC_CHARS).collect();
+        let mut state = self.lock();
+        if state.diagnostics.len() >= MAX_DIAGNOSTIC_LINES {
+            state.diagnostics.remove(0);
         }
-    });
-    let status = tokio::select! {status=child.wait()=>status?,_=cancel.cancelled()=>{terminate_process_tree(pid,true).await;sleep(Duration::from_secs(2)).await;if child.try_wait()?.is_none(){terminate_process_tree(pid,false).await;}let _=child.wait().await;let _=stdout_task.await;let _=stderr_task.await;let guard=state.lock().await;return Ok(RunnerOutcome{cancelled:true,output_path:guard.output_path.clone(),title:guard.title.clone(),diagnostics:guard.diagnostics.clone(),error:None});}};
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-    let guard = state.lock().await;
-    let error = if status.success() {
-        None
-    } else {
-        Some(classify_error(&guard.diagnostics))
-    };
-    Ok(RunnerOutcome {
-        cancelled: false,
-        output_path: guard.output_path.clone(),
-        title: guard.title.clone(),
-        diagnostics: guard.diagnostics.clone(),
-        error,
-    })
+        state.diagnostics.push(line.clone());
+        let _ = self.events.send(RunnerEvent::Diagnostic(line));
+    }
+
+    fn published(&self, path: PathBuf) {
+        let path = path.to_string_lossy().into_owned();
+        let mut state = self.lock();
+        state.output_path = Some(path.clone());
+        state.output_created = true;
+        let _ = self.events.send(RunnerEvent::Output {
+            path,
+            title: state.title.clone(),
+        });
+    }
+
+    fn outcome(&self, cancelled: bool, error: Option<String>) -> RunnerOutcome {
+        let state = self.lock();
+        RunnerOutcome {
+            cancelled,
+            output_path: state.output_path.clone(),
+            output_created: state.output_created,
+            title: state.title.clone(),
+            diagnostics: state.diagnostics.clone(),
+            error,
+        }
+    }
 }
 
-#[derive(Default)]
-struct OutcomeState {
-    output_path: Option<String>,
-    title: Option<String>,
-    diagnostics: Vec<String>,
-    bytes: usize,
-}
-async fn push_diagnostic(
-    state: &Arc<Mutex<OutcomeState>>,
-    events: &tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
-    line: String,
-) {
-    let mut guard = state.lock().await;
-    let bytes = line.len();
-    while (guard.diagnostics.len() >= 250 || guard.bytes + bytes > 256 * 1024)
-        && !guard.diagnostics.is_empty()
-    {
-        let removed = guard.diagnostics.remove(0);
-        guard.bytes = guard.bytes.saturating_sub(removed.len());
+fn file_error_category(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => "destination_permission",
+        std::io::ErrorKind::StorageFull => "disk_full",
+        _ => "download_failed",
     }
-    guard.bytes += bytes;
-    guard.diagnostics.push(line.clone());
-    let _ = events.send(RunnerEvent::Diagnostic(line));
+    .into()
 }
+
 fn classify_error(lines: &[String]) -> String {
     let text = lines.join("\n").to_lowercase();
     if text.contains("unsupported url") {
@@ -167,4 +277,29 @@ fn classify_error(lines: &[String]) -> String {
         "download_failed"
     }
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_from_either_pipe_are_redacted_and_bounded() {
+        let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let log = Log {
+            state: Mutex::default(),
+            events,
+            staged: false,
+        };
+        log.line("fetching access_token=private-value");
+        log.line(&"x".repeat(100_000));
+        for index in 0..MAX_DIAGNOSTIC_LINES {
+            log.diagnostic(&index.to_string());
+        }
+        while let Ok(RunnerEvent::Diagnostic(line)) = receiver.try_recv() {
+            assert!(!line.contains("private-value"));
+            assert!(line.len() <= MAX_DIAGNOSTIC_CHARS);
+        }
+        assert_eq!(log.lock().diagnostics.len(), MAX_DIAGNOSTIC_LINES);
+    }
 }

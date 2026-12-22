@@ -1,4 +1,7 @@
-use std::{ffi::OsString, path::Path};
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+};
 
 use url::Url;
 
@@ -10,9 +13,13 @@ use crate::{
     error::{AppError, AppResult},
 };
 
+use super::staging::StagingOptions;
+
 const MANAGED_FLAGS: &[&str] = &[
     "--ignore-config",
     "--no-simulate",
+    "--progress",
+    "--no-progress",
     "--progress-template",
     "--print",
     "-P",
@@ -39,9 +46,12 @@ const MANAGED_FLAGS: &[&str] = &[
     "--cookies",
     "--cookies-from-browser",
     "--ffmpeg-location",
+    "-R",
     "--retries",
     "--fragment-retries",
+    "-r",
     "--limit-rate",
+    "--rate-limit",
     "--js-runtimes",
     "--no-js-runtimes",
     "--recode-video",
@@ -116,6 +126,9 @@ const MANAGED_FLAGS: &[&str] = &[
     "--legacy-server-connect",
     "--mtime",
     "--no-mtime",
+    // Shorthand for several of the options above.
+    "-t",
+    "--preset-alias",
 ];
 
 // These options escape the app's typed process and file boundaries. Keeping
@@ -161,21 +174,27 @@ const UNSAFE_FLAGS: &[&str] = &[
     "--client-certificate",
     "--client-certificate-key",
     "--client-certificate-password",
+    "-s",
     "--simulate",
     "--skip-download",
+    "--no-download",
+    "--enable-file-urls",
     "-O",
 ];
 
+/// True when yt-dlp would read `argument` as `flag`: long options may be
+/// abbreviated, and short ones may be joined ("-vU") or carry a value ("-opath").
+/// Every short option that takes a value is in the lists above, so any listed
+/// letter in a cluster is an option, never part of an allowed option's value.
 fn matches_flag(argument: &str, flag: &str) -> bool {
-    let name = argument.split_once('=').map_or(argument, |(name, _)| name);
-    if flag.starts_with("--") && name.starts_with("--") {
-        flag.starts_with(name)
+    if argument.starts_with("--") {
+        let name = argument.split_once('=').map_or(argument, |(name, _)| name);
+        flag.starts_with("--") && flag.starts_with(name)
     } else {
-        name == flag
-            || (flag.starts_with('-')
-                && !flag.starts_with("--")
-                && name.starts_with(flag)
-                && name.len() > flag.len())
+        match (argument.strip_prefix('-'), flag.strip_prefix('-')) {
+            (Some(cluster), Some(letter)) if !letter.starts_with('-') => cluster.contains(letter),
+            _ => false,
+        }
     }
 }
 
@@ -520,25 +539,60 @@ fn format_selector(request: &DownloadRequest, settings: &AppSettings) -> AppResu
     Ok(selector)
 }
 
+/// Everything the runner needs for one download.
+#[derive(Debug, Clone, Default)]
+pub struct DownloadPlan {
+    /// yt-dlp arguments without the output folder, which the runner adds.
+    pub args: Vec<OsString>,
+    pub destination: Option<PathBuf>,
+    /// Set when the job works in its own folder and moves finished files out.
+    pub staging: Option<StagingOptions>,
+    /// `--max-downloads` is set, so stopping at the limit is a success.
+    pub max_downloads: bool,
+}
+
+impl From<Vec<OsString>> for DownloadPlan {
+    fn from(args: Vec<OsString>) -> Self {
+        Self {
+            args,
+            ..Self::default()
+        }
+    }
+}
+
 pub fn build_download_args(
     request: &DownloadRequest,
     settings: &AppSettings,
-) -> AppResult<Vec<OsString>> {
+) -> AppResult<DownloadPlan> {
+    Ok(DownloadPlan {
+        args: download_args(request, settings)?,
+        destination: Some(PathBuf::from(&request.destination)),
+        // Playlists download straight into the destination: skipping items that
+        // are already there is what lets a retry or a repeat run continue.
+        staging: (!request.is_playlist).then(|| StagingOptions::new(request)),
+        max_downloads: request.options.max_downloads.is_some(),
+    })
+}
+
+fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
     validate_request(request)?;
     let options = &request.options;
     let event = "__YTDLP_GUI__";
-    let overwrite = if options.force_overwrites {
+    // A staged job replaces files when it moves them out, not while it works.
+    let overwrite = if options.force_overwrites && request.is_playlist {
         "--force-overwrites"
     } else {
         "--no-overwrites"
     };
     let mut args: Vec<OsString> = vec![
         "--ignore-config".into(), "--no-update".into(), "--no-simulate".into(), "--newline".into(), "--color".into(), "never".into(),
+        // --print implies --quiet, which would also silence the progress records.
+        "--progress".into(),
         "--progress-delta".into(), "0.25".into(), overwrite.into(), "--part".into(), "--continue".into(),
         "--progress-template".into(), format!(r#"download:{event}{{"v":1,"kind":"download","status":%(progress.status|null)j,"downloadedBytes":%(progress.downloaded_bytes|null)j,"totalBytes":%(progress.total_bytes|null)j,"totalBytesEstimate":%(progress.total_bytes_estimate|null)j,"speed":%(progress.speed|null)j,"eta":%(progress.eta|null)j,"filename":%(progress.filename|null)j,"playlistIndex":%(info.playlist_index|null)j,"playlistCount":%(info.playlist_count|null)j}}"#).into(),
         "--progress-template".into(), format!(r#"postprocess:{event}{{"v":1,"kind":"postprocess","status":%(progress.status|null)j,"postprocessor":%(progress.postprocessor|null)j,"filename":%(info.filepath|null)j}}"#).into(),
         "--print".into(), format!(r#"after_move:{event}{{"v":1,"kind":"after_move","filepath":%(.filepath|null)j,"title":%(.title|null)j}}"#).into(),
-        "-P".into(), OsString::from(&request.destination), "-o".into(), OsString::from(&request.filename_template),
+        "-o".into(), output_template(request).into(),
         "--retries".into(), settings.retries.to_string().into(), "--fragment-retries".into(), settings.fragment_retries.to_string().into(),
     ];
 
@@ -773,6 +827,48 @@ pub fn build_download_args(
     Ok(args)
 }
 
+/// The filename template, with the selected section added for clips so a clip
+/// never has the same name as the full video or another clip.
+fn output_template(request: &DownloadRequest) -> String {
+    let template = &request.filename_template;
+    let Some(clip) = request.options.clip.as_ref() else {
+        return template.clone();
+    };
+    let range = format!(
+        "{}-{}",
+        clip_label(clip.start_seconds),
+        clip_label(clip.start_seconds + clip.duration_seconds)
+    );
+    let suffix = if request.options.restrict_filenames {
+        format!("_clip_{range}")
+    } else {
+        format!(" [clip {range}]")
+    };
+    match template.strip_suffix(".%(ext)s") {
+        Some(stem) => format!("{stem}{suffix}.%(ext)s"),
+        None => format!("{template}{suffix}"),
+    }
+}
+
+/// A time that is readable and valid in file names, such as "1m05.5s".
+fn clip_label(seconds: f64) -> String {
+    let total_milliseconds = (seconds * 1000.0).round() as u64;
+    let hours = total_milliseconds / 3_600_000;
+    let minutes = (total_milliseconds % 3_600_000) / 60_000;
+    let seconds = (total_milliseconds % 60_000) / 1000;
+    let fraction = match total_milliseconds % 1000 {
+        0 => String::new(),
+        value => format!(".{value:03}").trim_end_matches('0').to_owned(),
+    };
+    if hours > 0 {
+        format!("{hours}h{minutes:02}m{seconds:02}{fraction}s")
+    } else if minutes > 0 {
+        format!("{minutes}m{seconds:02}{fraction}s")
+    } else {
+        format!("{seconds}{fraction}s")
+    }
+}
+
 fn format_timestamp(seconds: f64) -> String {
     let total_milliseconds = (seconds * 1000.0).round() as u64;
     let hours = total_milliseconds / 3_600_000;
@@ -818,7 +914,7 @@ mod tests {
     }
     #[test]
     fn builds_quality_cap_without_shell_string() {
-        let args = build_download_args(&request(), &AppSettings::default()).unwrap();
+        let args = download_args(&request(), &AppSettings::default()).unwrap();
         assert!(
             args.iter()
                 .any(|arg| arg.to_string_lossy().contains("height<=1080"))
@@ -833,7 +929,7 @@ mod tests {
         for height in ["480", "360", "240", "144"] {
             let mut value = request();
             value.options.quality = height.into();
-            let args = build_download_args(&value, &AppSettings::default()).unwrap();
+            let args = download_args(&value, &AppSettings::default()).unwrap();
             assert!(
                 args.iter()
                     .any(|arg| arg.to_string_lossy().contains(&format!("height<={height}"))),
@@ -860,7 +956,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        let args = build_download_args(&value, &settings)
+        let args = download_args(&value, &settings)
             .unwrap()
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -892,7 +988,7 @@ mod tests {
         value.options.mode = MediaMode::Audio;
         value.options.audio_format = AudioFormat::Opus;
 
-        let args = build_download_args(&value, &AppSettings::default())
+        let args = download_args(&value, &AppSettings::default())
             .unwrap()
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -918,7 +1014,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        let args = build_download_args(&value, &settings).unwrap();
+        let args = download_args(&value, &settings).unwrap();
         let args = args
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1021,11 +1117,95 @@ mod tests {
             "--username=private",
             "-U",
             "-Otitle",
+            "-vU",
+            "-vo/tmp/elsewhere",
+            "-ivs",
+            "-tmp3",
+            "--enable-file-urls",
+            "--enable-file",
         ] {
             let mut value = request();
             value.options.custom_arguments = vec![flag.into()];
             assert!(build_download_args(&value, &AppSettings::default()).is_err());
         }
+    }
+
+    #[test]
+    fn allows_harmless_expert_flags_and_their_values() {
+        let mut value = request();
+        value.options.custom_arguments = vec![
+            "-v".into(),
+            "-ci".into(),
+            "--extractor-args".into(),
+            "youtube:player_client=web".into(),
+        ];
+        assert!(validate_request(&value).is_ok());
+    }
+
+    fn template_of(args: &[String]) -> &str {
+        let index = args.iter().position(|argument| argument == "-o").unwrap();
+        &args[index + 1]
+    }
+
+    #[test]
+    fn names_clips_after_their_section() {
+        let mut value = request();
+        value.filename_template = "%(title).200B [%(id)s].%(ext)s".into();
+        assert_eq!(template_of(&args_of(&value)), value.filename_template);
+        value.options.clip = Some(crate::domain::ClipOptions {
+            start_seconds: 12.5,
+            duration_seconds: 3650.0,
+            precise: false,
+        });
+        assert_eq!(
+            template_of(&args_of(&value)),
+            "%(title).200B [%(id)s] [clip 12.5s-1h01m02.5s].%(ext)s"
+        );
+        value.options.restrict_filenames = true;
+        value.filename_template = "%(id)s".into();
+        assert_eq!(
+            template_of(&args_of(&value)),
+            "%(id)s_clip_12.5s-1h01m02.5s"
+        );
+        assert_eq!(clip_label(65.25), "1m05.25s");
+        assert_eq!(clip_label(0.0), "0s");
+    }
+
+    #[test]
+    fn single_media_is_staged_and_playlists_are_not() {
+        let settings = AppSettings::default();
+        let mut value = request();
+        value.options.force_overwrites = true;
+        value.options.max_downloads = Some(1);
+        let plan = build_download_args(&value, &settings).unwrap();
+        let staging = plan.staging.unwrap();
+        assert!(staging.replace);
+        assert!(plan.max_downloads);
+        assert_eq!(plan.destination, Some(PathBuf::from(&value.destination)));
+        assert!(
+            plan.args
+                .iter()
+                .any(|argument| argument == "--no-overwrites")
+        );
+
+        // A retry finds its partial files; a different request gets its own.
+        value.thumbnail = Some("https://example.com/signed.jpg".into());
+        assert_eq!(StagingOptions::new(&value).key, staging.key);
+        value.options.quality = "720".into();
+        assert_ne!(StagingOptions::new(&value).key, staging.key);
+
+        value.is_playlist = true;
+        let plan = build_download_args(&value, &settings).unwrap();
+        assert!(plan.staging.is_none());
+    }
+
+    #[test]
+    fn asks_for_progress_despite_the_quiet_mode_print_implies() {
+        assert!(
+            args_of(&request())
+                .iter()
+                .any(|argument| argument == "--progress")
+        );
     }
 
     #[test]
@@ -1057,7 +1237,7 @@ mod tests {
             }),
             ..AppSettings::default()
         };
-        build_download_args(value, &settings)
+        download_args(value, &settings)
             .unwrap()
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())
@@ -1242,7 +1422,7 @@ mod tests {
             http_chunk_size_mb: Some(10),
             ..AppSettings::default()
         };
-        let args = build_download_args(&request(), &settings)
+        let args = download_args(&request(), &settings)
             .unwrap()
             .iter()
             .map(|argument| argument.to_string_lossy().into_owned())

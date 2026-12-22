@@ -43,7 +43,7 @@ Audited against the local upstream source tree at `D:\Coding2.0\yt-dlp-master`, 
 | Proxy | `--proxy <url>` | Credential-bearing URLs are rejected. |
 | Cookie file | `--cookies <path>` | File contents never enter app storage. |
 | Retries | `--retries <n> --fragment-retries <n>` | App-level retry creates a clean new attempt. |
-| Progress | `--newline --progress-template ...` | Parsed from an app-owned sentinel prefix. |
+| Progress | `--newline --progress --progress-template ...` | Parsed from an app-owned sentinel prefix. |
 | Final output | `--print after_move:...` | Used to persist the completed file path. |
 | Automatic GPU conversion | direct `ffmpeg` argv using the first working NVENC or AMF encoder for the requested codec | Default off. Chosen from the "Convert on GPU" group of the Video codec list, which shows codecs the GPU cannot encode as disabled. The provider is never persisted or manually selected. Writes a new MKV; source is removed only after success. |
 | GPU decode | provider-specific hardware decode arguments | Advanced opt-in shown only after a real runtime decode probe; software decode remains the compatibility fallback. |
@@ -63,7 +63,7 @@ Every option group in the pinned yt-dlp `options.py`, and where each option live
 | Subtitles | `--write-subs`, `--write-auto-subs`, `--sub-langs` (chips from the video plus free patterns) | | | `--sub-format` (conversion covers it), `--list-subs` (analysis lists them) |
 | Download | `--concurrent-fragments`, `--playlist-random`, reversed order (`-I ::-1`), `--download-sections` (clips), `--add-headers` (Referer, User-Agent) | `--limit-rate`, `--retries`, `--fragment-retries`, `--http-chunk-size` | | `--throttled-rate`, `--retry-sleep`, `--buffer-size`, `--keep-fragments`, `--hls-use-mpegts`, `--lazy-playlist` (rare); `--downloader*` (runs other programs) |
 | Workarounds | Referer and User-Agent headers | `--sleep-requests`, `--legacy-server-connect` | | `--no-check-certificates`, `--prefer-insecure` (disable transport security); `--encoding`, `--bidi-workaround`, `--sleep-subtitles` (rare) |
-| Verbosity and simulation | | | `--newline`, `--progress-template`, `--progress-delta`, `--print`, `--no-simulate` | Dump, list, and simulate modes (analysis covers them); `--print-to-file`, `--write-pages`, `--dump-pages` (write outside the destination) |
+| Verbosity and simulation | | | `--newline`, `--progress`, `--progress-template`, `--progress-delta`, `--print`, `--no-simulate` | Dump, list, and simulate modes (analysis covers them); `--print-to-file`, `--write-pages`, `--dump-pages` (write outside the destination) |
 | Filesystem | Filename presets (`-o`), `--restrict-filenames`, `--windows-filenames`, `--trim-filenames`, `--force-overwrites`, `--write-description`, `--write-info-json`, `--write-comments` | Default folder, filename template, `--no-mtime` | `-P`, `--no-overwrites`, `--part`, `--continue`, cookies | `--batch-file`, `--load-info-json`, `--cache-dir` (read or write outside the destination); `--output-na-placeholder`, `--write-playlist-metafiles`, `--clean-info-json` (defaults are right) |
 | Thumbnails | `--write-thumbnail` with JPG, PNG, or WebP | | | `--write-all-thumbnails`, `--list-thumbnails` (rare) |
 | Internet shortcuts | `--write-link` | | | Platform-specific variants (`--write-link` already picks the right one) |
