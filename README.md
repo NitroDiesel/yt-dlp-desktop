@@ -33,7 +33,7 @@ There are good yt-dlp front-ends already, such as [Parabolic](https://github.com
 - **A real download manager.** One list of every download with its video thumbnail, a details panel, paste-a-link-anywhere, and a queue that survives a restart. Downloads stopped by a crash or shutdown are marked so you can resume them.
 - **GPU conversion that is tested, not guessed.** NVENC and AMF codecs appear only after a real test encode succeeds on your GPU and driver.
 - **Stays current safely.** New versions of the app install themselves from this repository's releases once no download is running, and each one must carry the project's update signature. The app also updates its own copy of yt-dlp through yt-dlp's updater, which checks each download against the official release checksums, with the bundled build as a fallback.
-- **Careful with your computer.** yt-dlp runs as a direct process with typed arguments and never through a shell. The app only opens or deletes files it downloaded into the folder you chose, and deleted files go to the Recycle Bin or Trash. It sends no telemetry, and cookie files are read in place, never copied.
+- **Careful with your computer.** yt-dlp runs as a direct process with typed arguments and never through a shell. The app only opens or deletes files it downloaded into the folder you chose, and deleted files go to the Recycle Bin or Trash. It sends no telemetry, and cookie files are read in place, never copied. With a proxy set, the window loads no thumbnails or previews from the site directly.
 - **Free and open source,** under the GPL, with no account, ads, or subscription. Every release publishes checksums and GitHub build provenance, so you can check that an installer came from this repository.
 
 ## Features
