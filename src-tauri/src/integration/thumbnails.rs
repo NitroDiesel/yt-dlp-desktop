@@ -82,7 +82,10 @@ async fn download(url: &str, proxy: Option<&str>) -> AppResult<Vec<u8>> {
         AppError::Process(format!("The thumbnail could not be saved: {error}"))
     };
     // reqwest is built without a bundled crypto provider; the updater uses ring too.
+    // rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; the
+    // alternative (aws-lc-rs) needs a C toolchain in every build. Revisit with 0.24.
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
     // https only, redirects included, so a link can't be downgraded to plain http.
