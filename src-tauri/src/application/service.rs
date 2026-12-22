@@ -583,10 +583,12 @@ impl AppService {
                     let capability = self.hardware_for(&settings, false).await;
                     if let Some(encoder) = capability.encoder_for(&conversion.codec).cloned() {
                         let conversion_options = conversion.clone();
+                        let remove_input = outcome.output_created;
                         let converter = tokio::spawn(async move {
                             run_hardware_conversion(
                                 &ffmpeg,
                                 &input,
+                                remove_input,
                                 &conversion_options,
                                 &encoder,
                                 conversion_cancel,

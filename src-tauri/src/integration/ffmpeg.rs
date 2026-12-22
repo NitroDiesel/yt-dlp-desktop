@@ -1,43 +1,36 @@
 use std::{
+    ffi::OsStr,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
+    process::{Output, Stdio},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 #[cfg(not(target_os = "macos"))]
 use futures::future::join_all;
-#[cfg(not(target_os = "macos"))]
-use std::process::Output;
-#[cfg(not(target_os = "macos"))]
-use tokio::time::timeout;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
     process::Command,
-    sync::Mutex,
-    time::{Duration, sleep},
+    time::{Duration, timeout},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
     domain::{
-        DownloadProgress, HardwareAccelerationInfo, HardwareEncoderInfo, HardwareEncoderProvider,
-        VideoConversionOptions,
+        DownloadProgress, HardwareAccelerationInfo, HardwareCodec, HardwareEncoderInfo,
+        HardwareEncoderProvider, VideoConversionOptions,
     },
     error::{AppError, AppResult},
     integration::{
-        process::{configure_grouped_background_process, terminate_process_tree},
+        child_output::{drain, read_lines},
+        output_files::move_without_replacing,
+        process::{
+            configure_background_process, configure_grouped_background_process,
+            terminate_process_tree,
+        },
         yt_dlp::{RunnerEvent, redact},
     },
 };
 
-#[cfg(not(target_os = "macos"))]
-use crate::integration::process::configure_background_process;
-
-#[cfg(not(target_os = "macos"))]
-use crate::domain::HardwareCodec;
-
-#[cfg(not(target_os = "macos"))]
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub async fn inspect_hardware_acceleration(ffmpeg: Option<&Path>) -> HardwareAccelerationInfo {
@@ -312,8 +305,7 @@ fn append_encoder_options(args: &mut Vec<String>, provider: &HardwareEncoderProv
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-async fn run_probe(executable: &Path, args: &[&str]) -> Result<Output, String> {
+async fn run_probe(executable: &Path, args: &[impl AsRef<OsStr>]) -> Result<Output, String> {
     let mut command = Command::new(executable);
     command
         .args(args)
@@ -325,7 +317,7 @@ async fn run_probe(executable: &Path, args: &[&str]) -> Result<Output, String> {
     match timeout(PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => Err(format!("FFmpeg could not be started: {error}")),
-        Err(_) => Err("FFmpeg capability detection timed out.".into()),
+        Err(_) => Err("FFmpeg did not answer in time.".into()),
     }
 }
 
@@ -340,15 +332,132 @@ fn short_process_message(output: &Output, fallback: &str) -> String {
     message.chars().take(240).collect()
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum StreamKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct InputStream {
+    kind: StreamKind,
+    codec: String,
+    /// A cover image stored as a video stream.
+    cover: bool,
+    /// More than 8 bits per color channel.
+    high_bit_depth: bool,
+}
+
+/// Reads the streams of `input` from FFmpeg's own listing, because a custom
+/// FFmpeg may come without FFprobe. Empty when the listing can't be read.
+async fn inspect_streams(ffmpeg: &Path, input: &Path) -> Vec<InputStream> {
+    let args = [
+        OsStr::new("-hide_banner"),
+        OsStr::new("-nostdin"),
+        OsStr::new("-i"),
+        input.as_os_str(),
+    ];
+    // FFmpeg exits with an error here because no output was requested.
+    match run_probe(ffmpeg, &args).await {
+        Ok(output) => parse_streams(&String::from_utf8_lossy(&output.stderr)),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_streams(listing: &str) -> Vec<InputStream> {
+    static STREAM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"^\s*Stream #0:\d+\S*: (\w+): ([^\s,]+)(.*)$").unwrap()
+    });
+    static HIGH_BIT_DEPTH: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\b(\w*p(9|1[0246])(le|be)|p01[026])\b").unwrap());
+    listing
+        .lines()
+        .filter_map(|line| STREAM.captures(line))
+        .map(|stream| InputStream {
+            kind: match &stream[1] {
+                "Video" => StreamKind::Video,
+                "Audio" => StreamKind::Audio,
+                "Subtitle" => StreamKind::Subtitle,
+                _ => StreamKind::Other,
+            },
+            codec: stream[2].to_owned(),
+            cover: stream[3].contains("(attached pic)"),
+            high_bit_depth: HIGH_BIT_DEPTH.is_match(&stream[3]),
+        })
+        .collect()
+}
+
+/// The main video is encoded and everything else is copied. Data streams (MP4
+/// chapter tracks and timecodes) are left out because Matroska can't hold them;
+/// chapters themselves are carried over separately. MP4's own subtitle format
+/// becomes SRT for the same reason.
+fn stream_args(
+    streams: &[InputStream],
+    codec: &HardwareCodec,
+    encoder: &str,
+    encoder_options: Vec<String>,
+) -> Vec<String> {
+    let video = main_video(streams).map_or(0, |(index, _)| index);
+    let mut args = [
+        "-map", "0:v", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-c", "copy",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.extend([format!("-c:v:{video}"), encoder.to_owned()]);
+    args.extend(encoder_options);
+    if needs_8_bit(streams, codec) {
+        args.extend([format!("-pix_fmt:v:{video}"), "yuv420p".into()]);
+    }
+    for (index, subtitle) in streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Subtitle)
+        .enumerate()
+    {
+        if subtitle.codec == "mov_text" {
+            args.extend([format!("-c:s:{index}"), "srt".into()]);
+        }
+    }
+    args
+}
+
+/// The first real video stream, with its index among the video streams.
+fn main_video(streams: &[InputStream]) -> Option<(usize, &InputStream)> {
+    streams
+        .iter()
+        .filter(|stream| stream.kind == StreamKind::Video)
+        .enumerate()
+        .find(|(_, stream)| !stream.cover)
+}
+
+/// The GPU H.264 encoders accept only 8-bit video.
+fn needs_8_bit(streams: &[InputStream], codec: &HardwareCodec) -> bool {
+    *codec == HardwareCodec::H264
+        && main_video(streams).is_some_and(|(_, stream)| stream.high_bit_depth)
+}
+
+/// Deletes the unfinished output however the conversion ends.
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 pub struct ConversionOutcome {
     pub output_path: PathBuf,
     pub diagnostics: Vec<String>,
     pub cancelled: bool,
 }
 
+/// Converts `input` into a new MKV beside it. `remove_input` is for a source
+/// this job downloaded; any other file is kept.
 pub async fn run_hardware_conversion(
     ffmpeg: &Path,
     input: &Path,
+    remove_input: bool,
     options: &VideoConversionOptions,
     encoder: &HardwareEncoderInfo,
     cancel: CancellationToken,
@@ -360,15 +469,13 @@ pub async fn run_hardware_conversion(
             "The downloaded source is not a regular file".into(),
         ));
     }
-    let output_path = available_output_path(&input, &encoder.provider)?;
-    let temporary_path = output_path.with_file_name(format!(
-        ".{}.{}.part.mkv",
-        output_path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or("conversion"),
-        Uuid::new_v4()
-    ));
+    let parent = input
+        .parent()
+        .ok_or_else(|| AppError::Validation("The download has no parent folder".into()))?;
+    // Only the identifier: adding it to a long title could exceed the limit on
+    // file name length.
+    let temporary = TemporaryFile(parent.join(format!(".{}.part.mkv", Uuid::new_v4())));
+    let streams = inspect_streams(ffmpeg, &input).await;
     let mut command = Command::new(ffmpeg);
     command
         .arg("-hide_banner")
@@ -376,7 +483,11 @@ pub async fn run_hardware_conversion(
         .arg("-loglevel")
         .arg("warning")
         .arg("-y");
-    if options.use_hardware_decode && encoder.decode_available {
+    // Frames decoded on the GPU stay there, where they can't be reduced to 8 bits.
+    if options.use_hardware_decode
+        && encoder.decode_available
+        && !needs_8_bit(&streams, &encoder.codec)
+    {
         let backend = encoder
             .decode_backend
             .as_deref()
@@ -387,15 +498,16 @@ pub async fn run_hardware_conversion(
             .arg("-hwaccel_output_format")
             .arg(if backend == "cuda" { "cuda" } else { "d3d11" });
     }
-    command
-        .arg("-i")
-        .arg(&input)
-        .args(["-map", "0", "-c", "copy", "-c:v:0"])
-        .arg(&encoder.encoder);
+    command.arg("-i").arg(&input);
     let mut encoder_args = Vec::new();
     append_encoder_options(&mut encoder_args, &encoder.provider, options.quality);
     command
-        .args(encoder_args)
+        .args(stream_args(
+            &streams,
+            &encoder.codec,
+            &encoder.encoder,
+            encoder_args,
+        ))
         .args([
             "-map_metadata",
             "0",
@@ -405,7 +517,7 @@ pub async fn run_hardware_conversion(
             "pipe:1",
             "-nostats",
         ])
-        .arg(&temporary_path)
+        .arg(&temporary.0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -429,108 +541,102 @@ pub async fn run_hardware_conversion(
     let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
     let diagnostic_state = diagnostics.clone();
     let diagnostic_events = events.clone();
-    let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let line: String = redact(&line).chars().take(1000).collect();
-            let mut guard = diagnostic_state.lock().await;
-            if guard.len() >= 150 {
-                guard.remove(0);
-            }
-            guard.push(line.clone());
-            let _ = diagnostic_events.send(RunnerEvent::Diagnostic(line));
+    let push_diagnostic = move |line: &str| {
+        let line: String = redact(line).chars().take(1000).collect();
+        let mut lines = diagnostic_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if lines.len() >= 150 {
+            lines.remove(0);
         }
-    });
+        lines.push(line.clone());
+        let _ = diagnostic_events.send(RunnerEvent::Diagnostic(line));
+    };
+    let push_warning = push_diagnostic.clone();
+    let stderr_task = tokio::spawn(read_lines(stderr, move |line| push_diagnostic(&line)));
     let progress_events = events.clone();
     let conversion_stage = format!("{} GPU conversion", encoder.provider.label());
-    let stdout_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if line == "progress=continue" {
-                let _ = progress_events.send(RunnerEvent::Progress(DownloadProgress {
-                    stage: Some(conversion_stage.clone()),
-                    ..DownloadProgress::default()
-                }));
-            }
+    let stdout_task = tokio::spawn(read_lines(stdout, move |line| {
+        if line == "progress=continue" {
+            let _ = progress_events.send(RunnerEvent::Progress(DownloadProgress {
+                stage: Some(conversion_stage.clone()),
+                ..DownloadProgress::default()
+            }));
         }
-    });
+    }));
     let status = tokio::select! {
         result = child.wait() => Some(result?),
         _ = cancel.cancelled() => {
             terminate_process_tree(pid, true).await;
-            sleep(Duration::from_secs(2)).await;
-            if child.try_wait()?.is_none() {
+            if timeout(Duration::from_secs(2), child.wait()).await.is_err() {
                 terminate_process_tree(pid, false).await;
+                let _ = child.wait().await;
             }
-            let _ = child.wait().await;
             None
         }
     };
-    let _ = stdout_task.await;
-    let _ = stderr_task.await;
-    let captured = diagnostics.lock().await.clone();
-    match status {
-        None => {
-            let _ = tokio::fs::remove_file(&temporary_path).await;
-            Ok(ConversionOutcome {
-                output_path: input,
-                diagnostics: captured,
-                cancelled: true,
-            })
-        }
-        Some(status) if status.success() => {
-            let current_input = tokio::fs::canonicalize(&input).await?;
-            if current_input != input || !tokio::fs::metadata(&current_input).await?.is_file() {
-                let _ = tokio::fs::remove_file(&temporary_path).await;
-                return Err(AppError::Validation(
-                    "The downloaded source changed while it was being converted".into(),
-                ));
-            }
-            tokio::fs::rename(&temporary_path, &output_path).await?;
-            tokio::fs::remove_file(&input).await?;
-            Ok(ConversionOutcome {
-                output_path,
-                diagnostics: captured,
-                cancelled: false,
-            })
-        }
-        Some(status) => {
-            let _ = tokio::fs::remove_file(&temporary_path).await;
-            Err(AppError::Process(format!(
-                "{} conversion exited with {status}. The original download was kept.",
-                encoder.provider.label()
-            )))
-        }
+    drain(pid, stdout_task).await;
+    drain(pid, stderr_task).await;
+    let captured = || {
+        diagnostics
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    };
+    let Some(status) = status else {
+        return Ok(ConversionOutcome {
+            output_path: input,
+            diagnostics: captured(),
+            cancelled: true,
+        });
+    };
+    if !status.success() {
+        return Err(AppError::Process(format!(
+            "{} conversion exited with {status}. The original download was kept.",
+            encoder.provider.label()
+        )));
     }
+    let current_input = tokio::fs::canonicalize(&input).await?;
+    if current_input != input || !tokio::fs::metadata(&current_input).await?.is_file() {
+        return Err(AppError::Validation(
+            "The downloaded source changed while it was being converted".into(),
+        ));
+    }
+    let output_path =
+        move_without_replacing(std::slice::from_ref(&temporary.0), parent, |_, attempt| {
+            converted_name(&input, &encoder.provider, attempt)
+        })
+        .await?
+        .remove(0);
+    // The conversion is complete either way; on Windows a source that is open in
+    // a player can't be deleted.
+    if remove_input && let Err(error) = tokio::fs::remove_file(&input).await {
+        push_warning(&format!(
+            "The converted video is ready, but the original could not be deleted: {error}"
+        ));
+    }
+    Ok(ConversionOutcome {
+        output_path,
+        diagnostics: captured(),
+        cancelled: false,
+    })
 }
 
-fn available_output_path(input: &Path, provider: &HardwareEncoderProvider) -> AppResult<PathBuf> {
-    let parent = input
-        .parent()
-        .ok_or_else(|| AppError::Validation("The download has no parent folder".into()))?;
+fn converted_name(input: &Path, provider: &HardwareEncoderProvider, attempt: u32) -> String {
     let stem = input
         .file_stem()
         .and_then(|value| value.to_str())
         .filter(|value| !value.is_empty())
         .unwrap_or("download");
-    for index in 1..=100 {
-        let label = match provider {
-            HardwareEncoderProvider::Nvenc => "NVENC",
-            HardwareEncoderProvider::Amf => "AMF",
-        };
-        let suffix = if index == 1 {
-            format!(" [{label}]")
-        } else {
-            format!(" [{label} {index}]")
-        };
-        let candidate = parent.join(format!("{stem}{suffix}.mkv"));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
+    let label = match provider {
+        HardwareEncoderProvider::Nvenc => "NVENC",
+        HardwareEncoderProvider::Amf => "AMF",
+    };
+    if attempt == 1 {
+        format!("{stem} [{label}].mkv")
+    } else {
+        format!("{stem} [{label} {attempt}].mkv")
     }
-    Err(AppError::Validation(
-        "Could not choose a unique GPU-converted output filename".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -564,12 +670,218 @@ mod tests {
     }
 
     #[test]
-    fn chooses_a_non_destructive_sibling_name() {
-        let directory = tempfile::tempdir().unwrap();
-        let input = directory.path().join("video.webm");
-        std::fs::write(&input, b"source").unwrap();
-        let output = available_output_path(&input, &HardwareEncoderProvider::Amf).unwrap();
-        assert_eq!(output.file_name().unwrap(), "video [AMF].mkv");
+    fn names_the_output_after_the_source_and_encoder() {
+        let input = Path::new("folder/video.webm");
+        assert_eq!(
+            converted_name(input, &HardwareEncoderProvider::Amf, 1),
+            "video [AMF].mkv"
+        );
+        assert_eq!(
+            converted_name(input, &HardwareEncoderProvider::Nvenc, 2),
+            "video [NVENC 2].mkv"
+        );
+    }
+
+    const LISTING: &str = "Input #0, mov,mp4,m4a, from 'video.mp4':
+  Metadata:
+    title           : Stream #0:9: Video: fake, yuv420p
+  Stream #0:0[0x0]: Video: png, rgb24(pc), 320x180, 90k tbr, 90k tbn (attached pic)
+  Stream #0:1[0x1](und): Video: h264 (High 10) (avc1 / 0x31637661), yuv420p10le(tv, bt709, progressive), 320x240, 72 kb/s, 25 fps (default)
+  Stream #0:2[0x2](eng): Audio: aac (LC) (mp4a / 0x6134706D), 44100 Hz, mono, fltp, 69 kb/s (default)
+  Stream #0:3[0x3](eng): Subtitle: mov_text (tx3g / 0x67337874), 0 kb/s (default)
+  Stream #0:4[0x4](eng): Subtitle: subrip, 0 kb/s
+  Stream #0:5[0x5](eng): Data: bin_data (text / 0x74786574)
+At least one output file must be specified";
+
+    #[test]
+    fn maps_mp4_streams_that_matroska_accepts() {
+        let streams = parse_streams(LISTING);
+        assert_eq!(streams.len(), 6);
+        assert!(!streams[0].high_bit_depth && streams[1].high_bit_depth);
+        let args = stream_args(&streams, &HardwareCodec::H264, "h264_nvenc", vec![]);
+        for pair in [
+            ["-map", "0:v"],
+            ["-map", "0:a?"],
+            ["-map", "0:s?"],
+            ["-c", "copy"],
+            // The cover image is copied; the real video is encoded.
+            ["-c:v:1", "h264_nvenc"],
+            ["-pix_fmt:v:1", "yuv420p"],
+            ["-c:s:0", "srt"],
+        ] {
+            assert!(args.windows(2).any(|window| window == pair), "{pair:?}");
+        }
+        // No data streams, and SRT subtitles are copied as they are.
+        assert!(!args.iter().any(|value| value == "0" || value == "0:d"));
+        assert!(!args.iter().any(|value| value == "-c:s:1"));
+
+        let hevc = stream_args(&streams, &HardwareCodec::Hevc, "hevc_nvenc", vec![]);
+        assert!(!hevc.iter().any(|value| value.starts_with("-pix_fmt")));
+    }
+
+    #[test]
+    fn keeps_the_pixel_format_of_8_bit_video() {
+        let streams = parse_streams("  Stream #0:0: Video: vp9 (Profile 0), yuv420p(tv), 320x240");
+        let args = stream_args(&streams, &HardwareCodec::H264, "h264_amf", vec![]);
+        assert!(!args.iter().any(|value| value.starts_with("-pix_fmt")));
+        assert!(args.windows(2).any(|pair| pair == ["-c:v:0", "h264_amf"]));
+    }
+
+    /// The bundled FFmpeg, when the sidecars have been prepared (always in CI).
+    fn bundled_ffmpeg() -> Option<PathBuf> {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        std::fs::read_dir(folder)
+            .ok()?
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("ffmpeg-") && name.contains(std::env::consts::ARCH)
+                    })
+            })
+    }
+
+    /// A 10-bit MP4 with a chapter track and a text subtitle, which a plain
+    /// stream copy into Matroska rejects.
+    async fn make_mp4(ffmpeg: &Path, folder: &Path) -> PathBuf {
+        let subtitles = folder.join("subtitles.srt");
+        std::fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+        let chapters = folder.join("chapters.txt");
+        std::fs::write(
+            &chapters,
+            ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=Intro\n",
+        )
+        .unwrap();
+        let output = folder.join("video.mp4");
+        let status = Command::new(ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=1"])
+            .args(["-f", "lavfi", "-i", "sine=d=1", "-i"])
+            .arg(&subtitles)
+            .arg("-i")
+            .arg(&chapters)
+            .args(["-map", "0:v", "-map", "1:a", "-map", "2:s"])
+            .args(["-map_chapters", "3", "-c:v", "libx265"])
+            .args(["-x265-params", "log-level=none", "-pix_fmt", "yuv420p10le"])
+            .args(["-c:a", "aac", "-c:s", "mov_text"])
+            .arg(&output)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        output
+    }
+
+    #[tokio::test]
+    async fn converts_an_mp4_with_chapters_and_text_subtitles() {
+        let Some(ffmpeg) = bundled_ffmpeg() else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let input = make_mp4(&ffmpeg, folder.path()).await;
+        let streams = inspect_streams(&ffmpeg, &input).await;
+        assert!(
+            streams
+                .iter()
+                .any(|stream| stream.kind == StreamKind::Other)
+        );
+        assert!(needs_8_bit(&streams, &HardwareCodec::H264));
+
+        let output = folder.path().join("output.mkv");
+        let result = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-nostdin", "-i"])
+            .arg(&input)
+            .args(stream_args(&streams, &HardwareCodec::H264, "mpeg4", vec![]))
+            .arg(&output)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let converted = inspect_streams(&ffmpeg, &output).await;
+        assert_eq!(converted.len(), 3);
+        assert!(converted.iter().any(|stream| stream.codec == "subrip"));
+        assert!(!needs_8_bit(&converted, &HardwareCodec::H264));
+    }
+
+    /// Runs only on a computer with a working GPU encoder.
+    #[tokio::test]
+    async fn gpu_conversion_removes_only_its_own_source() {
+        let Some(ffmpeg) = bundled_ffmpeg() else {
+            return;
+        };
+        let info = inspect_hardware_acceleration(Some(&ffmpeg)).await;
+        let Some(encoder) = info.encoder_for(&HardwareCodec::H264) else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let input = make_mp4(&ffmpeg, folder.path()).await;
+        let options = VideoConversionOptions {
+            codec: HardwareCodec::H264,
+            quality: 30,
+            use_hardware_decode: true,
+        };
+        let mut outputs = Vec::new();
+        for remove_input in [false, true] {
+            let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+            let outcome = run_hardware_conversion(
+                &ffmpeg,
+                &input,
+                remove_input,
+                &options,
+                encoder,
+                CancellationToken::new(),
+                events,
+            )
+            .await
+            .unwrap();
+            assert_eq!(input.exists(), !remove_input);
+            outputs.push(outcome.output_path);
+        }
+        assert_ne!(outputs[0], outputs[1]);
+        assert!(outputs.iter().all(|output| output.exists()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_conversion_leaves_only_the_source() {
+        let Some(ffmpeg) = bundled_ffmpeg() else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let input = folder.path().join("broken.mp4");
+        std::fs::write(&input, "not a video").unwrap();
+        let encoder = HardwareEncoderInfo {
+            provider: HardwareEncoderProvider::Nvenc,
+            codec: HardwareCodec::H264,
+            encoder: "h264_nvenc".into(),
+            compiled: true,
+            available: true,
+            decode_backend: None,
+            decode_available: false,
+            message: None,
+        };
+        let options = VideoConversionOptions {
+            codec: HardwareCodec::H264,
+            quality: 30,
+            use_hardware_decode: false,
+        };
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let result = run_hardware_conversion(
+            &ffmpeg,
+            &input,
+            true,
+            &options,
+            &encoder,
+            CancellationToken::new(),
+            events,
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
         assert!(input.exists());
     }
 }
