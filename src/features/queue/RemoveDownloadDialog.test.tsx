@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -52,9 +52,15 @@ const failed: DownloadJob = { ...finished, id: "failed", status: "failed", outpu
 const playlist: DownloadJob = {
   ...finished,
   id: "playlist",
+  outputPath: "D:\\Downloads\\Mix\\01.mp4",
   request: { ...finished.request, isPlaylist: true },
 };
-const running: DownloadJob = { ...finished, id: "running", status: "downloading" };
+const running: DownloadJob = {
+  ...finished,
+  id: "running",
+  status: "downloading",
+  outputPath: undefined,
+};
 
 /** Opens the dialog the way the app does: through requestRemove. */
 function openRemove(jobIds: string | string[]) {
@@ -118,6 +124,25 @@ describe("Removing a download", () => {
     expect(mocks.removeHistory).not.toHaveBeenCalled();
     expect(useAppStore.getState().history).toEqual([finished]);
     expect(useAppStore.getState().removing?.jobIds).toEqual(["finished"]);
+  });
+
+  it("reports a removal that fails without a dialog", async () => {
+    mocks.removeHistory.mockRejectedValueOnce("Local data is locked");
+    useAppStore.setState({ history: [failed], actionError: undefined });
+    useAppStore.getState().requestRemove("failed");
+
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().actionError).toBe(
+        "Couldn't remove the download. Local data is locked.",
+      ),
+    );
+    expect(useAppStore.getState().history).toEqual([failed]);
+  });
+
+  it("follows a dialog the browser closed by itself", () => {
+    openRemove("finished");
+    fireEvent(screen.getByRole("dialog"), new Event("close"));
+    expect(useAppStore.getState().removing).toBeUndefined();
   });
 
   it("can be cancelled without changing anything", async () => {
@@ -201,6 +226,71 @@ describe("Removing several downloads", () => {
     expect(useAppStore.getState().history.map((job) => job.id)).toEqual(["second", "playlist"]);
     expect(useAppStore.getState().removing).toEqual({ jobIds: ["second"], skipped: 0 });
     mocks.trashJobOutput.mockReset();
+  });
+
+  it("leaves out a download that starts while the dialog is open, and says so", async () => {
+    const user = userEvent.setup();
+    const waiting: DownloadJob = { ...finished, id: "waiting", status: "queued", outputPath: undefined };
+    useAppStore.setState({ queue: [waiting], history: [finished, second], actionError: undefined });
+    openRemove(["waiting", "finished", "second"]);
+
+    act(() => useAppStore.getState().updateJob({ ...waiting, status: "downloading" }));
+    expect(screen.getByRole("dialog", { name: "Remove 2 downloads" })).toBeVisible();
+    expect(screen.getByText(/1 active download stays/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Remove" }));
+
+    expect(mocks.removeQueueJob).not.toHaveBeenCalled();
+    expect(useAppStore.getState().queue.map((job) => job.id)).toEqual(["waiting"]);
+    expect(useAppStore.getState().history).toEqual([]);
+    expect(useAppStore.getState().actionError).toMatch(/has started, so it stays/);
+  });
+
+  it("closes with an explanation when everything it asks about has started", async () => {
+    const waiting = ["w1", "w2"].map(
+      (id): DownloadJob => ({ ...finished, id, status: "queued", outputPath: undefined }),
+    );
+    useAppStore.setState({ queue: waiting, history: [], actionError: undefined });
+    openRemove(["w1", "w2"]);
+
+    await act(async () =>
+      waiting.forEach((job) => useAppStore.getState().updateJob({ ...job, status: "downloading" })),
+    );
+    expect(useAppStore.getState().removing).toBeUndefined();
+    expect(useAppStore.getState().actionError).toBe(
+      "2 downloads have started, so they stay in the list.",
+    );
+  });
+
+  it("trashes a file two entries share once, after the other entry is gone", async () => {
+    const user = userEvent.setup();
+    const copy = { ...finished, id: "copy" };
+    useAppStore.setState({ queue: [], history: [finished, copy] });
+    openRemove(["finished", "copy"]);
+
+    await user.click(screen.getByRole("checkbox", { name: /Also delete 1 file/ }));
+    await user.click(screen.getByRole("button", { name: "Remove and delete 1 file" }));
+
+    expect(mocks.trashJobOutput.mock.calls).toEqual([["copy"]]);
+    expect(mocks.removeHistory.mock.calls).toEqual([["finished"], ["copy"]]);
+    const [first, last] = mocks.removeHistory.mock.invocationCallOrder;
+    const [trashed] = mocks.trashJobOutput.mock.invocationCallOrder;
+    expect(first).toBeLessThan(trashed);
+    expect(trashed).toBeLessThan(last);
+    expect(useAppStore.getState().history).toEqual([]);
+  });
+
+  it("keeps a file that an entry staying in the list uses", async () => {
+    const user = userEvent.setup();
+    const copy = { ...finished, id: "copy" };
+    useAppStore.setState({ queue: [], history: [finished, second, copy] });
+    openRemove(["finished", "second"]);
+
+    expect(screen.getByText(/1 file stays, because another download/)).toBeVisible();
+    await user.click(screen.getByRole("checkbox", { name: /Also delete 1 file/ }));
+    await user.click(screen.getByRole("button", { name: "Remove and delete 1 file" }));
+
+    expect(mocks.trashJobOutput.mock.calls).toEqual([["second"]]);
+    expect(useAppStore.getState().history).toEqual([copy]);
   });
 
   it("does nothing when every selected download is still running", () => {

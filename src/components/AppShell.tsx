@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
+  AlertCircle,
   ArrowDown,
   CircleCheck,
   CircleStop,
@@ -11,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Settings,
+  X,
   type LucideIcon,
 } from "lucide-react";
 import { useAppStore } from "../app/store";
@@ -20,6 +22,7 @@ import {
   filterLabels,
   isRunning,
   linkFromText,
+  visiblePicks,
   type DownloadFilter,
 } from "../lib/jobs";
 import { formatBytes } from "../lib/format";
@@ -35,35 +38,34 @@ const filters: Array<{ filter: DownloadFilter; icon: LucideIcon }> = [
 
 /**
  * Ctrl/⌘+N, Ctrl/⌘+comma, Ctrl/⌘+B, pasting a link anywhere outside a field, and
- * for the downloads list Ctrl/⌘+A, Delete, and Escape.
+ * for the downloads list Ctrl/⌘+A, Delete, and Escape. An open dialog keeps its
+ * edits: none of these replace it, except that New download reads a pasted link.
  */
 function useGlobalShortcuts() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const store = useAppStore.getState();
       const modifier = event.ctrlKey || event.metaKey;
+      const dialogOpen =
+        store.newDownloadOpen || store.settingsOpen || store.removing !== undefined;
       if (modifier && !event.shiftKey && event.key.toLowerCase() === "n") {
         event.preventDefault();
-        store.openNewDownload();
+        if (!dialogOpen) store.openNewDownload();
       } else if (modifier && event.key === ",") {
         event.preventDefault();
-        store.showSettings();
+        if (!dialogOpen) store.showSettings();
       } else if (modifier && !event.shiftKey && event.key.toLowerCase() === "b") {
         event.preventDefault();
         store.toggleSidebar();
-      } else if (
-        store.newDownloadOpen ||
-        store.settingsOpen ||
-        store.removing ||
-        isEditable(event.target)
-      ) {
+      } else if (dialogOpen || isEditable(event.target)) {
         // The rest belong to the downloads list.
       } else if (modifier && !event.shiftKey && event.key.toLowerCase() === "a") {
         event.preventDefault();
         store.pickAll();
       } else if (event.key === "Delete") {
-        const selected = store.picked.length
-          ? store.picked
+        const picks = visiblePicks(store);
+        const selected = picks.length
+          ? picks
           : store.inspector?.kind === "job"
             ? [store.inspector.id]
             : [];
@@ -72,16 +74,17 @@ function useGlobalShortcuts() {
           store.requestRemove(selected);
         }
       } else if (event.key === "Escape") {
-        if (store.picked.length) store.clearPicked();
+        if (visiblePicks(store).length) store.clearPicked();
         else if (store.inspector) store.closeInspector();
       }
     };
     const onPaste = (event: ClipboardEvent) => {
-      if (isEditable(event.target)) return;
+      const store = useAppStore.getState();
+      if (isEditable(event.target) || store.settingsOpen || store.removing) return;
       const link = linkFromText(event.clipboardData?.getData("text") ?? "");
       if (!link) return;
       event.preventDefault();
-      useAppStore.getState().openNewDownload(link);
+      store.openNewDownload(link);
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("paste", onPaste);
@@ -249,7 +252,7 @@ function StatusBar() {
       return { speed: Math.round(speed / 10_000) * 10_000, running, waiting };
     }),
   );
-  const { completed, stopped } = useAppStore(
+  const { completed, failed } = useAppStore(
     useShallow((state) => countDownloads(state.queue, state.history)),
   );
   const queuePaused = useAppStore((state) => state.queuePaused);
@@ -270,7 +273,7 @@ function StatusBar() {
         <span>Active {running}</span>
         <span>Waiting {waiting}</span>
         <span>Completed {completed}</span>
-        <span>Failed {stopped}</span>
+        <span>Failed {failed}</span>
       </span>
       {queuePaused && <span className="status-bar__paused">Queue paused</span>}
       <UpdatePill running={running} />
@@ -284,6 +287,27 @@ function StatusBar() {
         {engineReady ? "Engine ready" : "Engine needs attention"}
       </button>
     </footer>
+  );
+}
+
+/** Why the last action on a download failed, until it is dismissed or another one runs. */
+function ActionError() {
+  const message = useAppStore((state) => state.actionError);
+  if (!message) return null;
+  return (
+    <div className="action-error" role="alert">
+      <AlertCircle aria-hidden="true" />
+      <p>{message}</p>
+      <button
+        type="button"
+        className="icon-button icon-button--small"
+        aria-label="Dismiss"
+        title="Dismiss"
+        onClick={() => useAppStore.setState({ actionError: undefined })}
+      >
+        <X />
+      </button>
+    </div>
   );
 }
 
@@ -308,6 +332,7 @@ export function AppShell({
         </main>
         {inspector}
       </div>
+      <ActionError />
       <StatusBar />
     </div>
   );

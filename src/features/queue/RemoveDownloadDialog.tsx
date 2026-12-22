@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { AlertCircle } from "lucide-react";
 import { useAppStore, type PendingRemoval } from "../../app/store";
-import { findJob, hasDeletableFile, jobTitle } from "../../lib/jobs";
+import { findJob, isRunning, jobTitle, removableFiles } from "../../lib/jobs";
 import { trashName } from "../../lib/platform";
+import { useModalDialog } from "../../lib/useModalDialog";
 import type { DownloadJob } from "../../types/contracts";
 
 function plural(count: number, one: string, many: string) {
@@ -13,35 +14,37 @@ function plural(count: number, one: string, many: string) {
 /**
  * Asks before removing downloads from the list, and whether their finished files
  * go too. Files go to the Recycle Bin or Trash, so a wrong choice can be undone there.
+ * The list can change while it is open: downloads that start meanwhile are left out.
  */
 export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
-  const jobs = useAppStore(
-    useShallow((state) =>
-      removal.jobIds
-        .map((id) => findJob(state.queue, state.history, id))
-        .filter((job): job is DownloadJob => job !== undefined),
-    ),
+  const { jobIds } = removal;
+  const { queue, history } = useAppStore(
+    useShallow((state) => ({ queue: state.queue, history: state.history })),
   );
+  const listed = jobIds
+    .map((id) => findJob(queue, history, id))
+    .filter((job): job is DownloadJob => job !== undefined);
+  const jobs = listed.filter((job) => !isRunning(job.status));
+  const active = removal.skipped + listed.length - jobs.length;
   const removeJobs = useAppStore((state) => state.removeJobs);
   const cancelRemove = useAppStore((state) => state.cancelRemove);
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const dialogRef = useModalDialog();
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [removing, setRemoving] = useState(false);
   const [error, setError] = useState<string>();
 
+  // Nothing left to ask about. removeJobs says so when that is because they started.
   useEffect(() => {
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
-  }, []);
-
-  useEffect(() => {
-    if (jobs.length === 0) cancelRemove();
-  }, [jobs.length, cancelRemove]);
+    if (jobs.length > 0 || removing) return;
+    cancelRemove();
+    void removeJobs(jobIds);
+  }, [jobs.length, removing, jobIds, cancelRemove, removeJobs]);
 
   if (jobs.length === 0) return null;
 
   const single = jobs.length === 1 ? jobs[0] : undefined;
-  const files = jobs.filter(hasDeletableFile).length;
+  const { files: deletable, kept } = removableFiles(jobs, queue, history);
+  const files = deletable.length;
   const keptPlaylists = jobs.some(
     (job) => job.request.isPlaylist && job.status === "completed",
   );
@@ -50,10 +53,7 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
     setRemoving(true);
     setError(undefined);
     try {
-      await removeJobs(
-        jobs.map((job) => job.id),
-        deleteFiles,
-      );
+      await removeJobs(jobIds, deleteFiles);
     } catch (reason) {
       setError(String(reason));
       setRemoving(false);
@@ -70,6 +70,11 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
         event.preventDefault();
         if (!removing) cancelRemove();
       }}
+      onClose={() => {
+        // The browser can close a dialog on a second Escape without asking.
+        if (removing) dialogRef.current?.showModal();
+        else cancelRemove();
+      }}
     >
       <header className="task-dialog__header">
         <h2 id="remove-download-title">
@@ -85,9 +90,17 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
           ) : (
             `Remove ${jobs.length} downloads from the list?`
           )}
-          {removal.skipped > 0 &&
-            ` ${plural(removal.skipped, "active download stays", "active downloads stay")}.`}
+          {active > 0 && ` ${plural(active, "active download stays", "active downloads stay")}.`}
         </p>
+        {kept > 0 && (
+          <p>
+            {single
+              ? "Its file stays, because another download in the list uses it."
+              : kept === 1
+                ? "1 file stays, because another download in the list uses it."
+                : `${kept} files stay, because other downloads in the list use them.`}
+          </p>
+        )}
         {files > 0 && (
           <label className="confirm-dialog__option">
             <input
@@ -129,7 +142,7 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
           disabled={removing}
           onClick={() => void confirm()}
         >
-          {deleteFiles
+          {deleteFiles && files > 0
             ? single
               ? "Remove and delete file"
               : `Remove and delete ${plural(files, "file", "files")}`

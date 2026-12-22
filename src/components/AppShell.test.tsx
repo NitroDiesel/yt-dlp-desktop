@@ -19,6 +19,8 @@ describe("AppShell", () => {
       settingsOpen: false,
       inspector: null,
       newDownloadOpen: false,
+      removing: undefined,
+      actionError: undefined,
       sidebarCollapsed: false,
       draftUrl: "",
       queue: [],
@@ -114,6 +116,47 @@ describe("AppShell", () => {
 
     await user.click(screen.getByRole("button", { name: "Update to 1.2.0" }));
     expect(installAppUpdate).toHaveBeenCalledOnce();
+  });
+
+  it("keeps an open dialog when a shortcut or a pasted link would replace it", () => {
+    render(
+      <AppShell>
+        <p>Downloads</p>
+      </AppShell>,
+    );
+    const link = "https://example.com/watch?v=1";
+
+    useAppStore.setState({ settingsOpen: true });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    paste(document.body, link);
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: true, newDownloadOpen: false });
+
+    useAppStore.setState({ settingsOpen: false, newDownloadOpen: true });
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, newDownloadOpen: true });
+    // New download itself still reads a pasted link.
+    paste(document.body, link);
+    expect(useAppStore.getState().draftUrl).toBe(link);
+
+    useAppStore.setState({ newDownloadOpen: false, removing: { jobIds: ["a"], skipped: 0 } });
+    fireEvent.keyDown(window, { key: "n", ctrlKey: true });
+    fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+    paste(document.body, link);
+    expect(useAppStore.getState()).toMatchObject({ settingsOpen: false, newDownloadOpen: false });
+  });
+
+  it("shows why an action failed until it is dismissed", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ actionError: "Couldn't open the file. The file is gone." });
+    render(
+      <AppShell>
+        <p>Downloads</p>
+      </AppShell>,
+    );
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The file is gone.");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("toggles the sidebar with Ctrl+B", () => {

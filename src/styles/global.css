@@ -306,9 +306,10 @@ kbd {
 .app {
   display: grid;
   grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr) var(--statusbar-height);
+  grid-template-rows: minmax(0, 1fr) auto var(--statusbar-height);
   grid-template-areas:
     "sidebar stage"
+    "sidebar error"
     "sidebar status";
   height: 100%;
   background: var(--background) var(--grain);
@@ -482,6 +483,33 @@ kbd {
 }
 
 /* ---------- Status bar ---------- */
+
+.action-error {
+  grid-area: error;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 12px 6px 20px;
+  border-top: 1px solid var(--border);
+  color: var(--error);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.action-error > svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin-top: 4px;
+}
+
+.action-error p {
+  flex: 1;
+  min-width: 0;
+  padding-block: 2px;
+  overflow-wrap: anywhere;
+}
 
 .status-bar {
   grid-area: status;
@@ -2548,6 +2576,10 @@ input[type="range"] {
   flex: 1;
   color: var(--muted-foreground);
   font-size: 12px;
+}
+
+.save-strip p[role="alert"] {
+  color: var(--error);
 }
 
 .update-pill {

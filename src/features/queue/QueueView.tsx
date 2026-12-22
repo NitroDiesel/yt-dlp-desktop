@@ -2,11 +2,12 @@ import { useMemo } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { ClipboardPaste, ListChecks, Pause, Play, Plus, Trash2, X } from "lucide-react";
-import { useAppStore } from "../../app/store";
+import { attempt, useAppStore } from "../../app/store";
 import {
   filterLabels,
   isRunning,
   visibleDownloads,
+  visiblePicks,
   type DownloadFilter,
 } from "../../lib/jobs";
 import { modifierKey } from "../../lib/platform";
@@ -81,7 +82,10 @@ export function QueueView() {
     () => visibleDownloads(queue, history, filter),
     [queue, history, filter],
   );
-  const pickedIds = useMemo(() => new Set(picked), [picked]);
+  const pickedIds = useMemo(
+    () => new Set(visiblePicks({ queue, history, filter, picked })),
+    [queue, history, filter, picked],
+  );
   const pickedJobs = jobs.filter((job) => pickedIds.has(job.id));
   const removable = pickedJobs.filter((job) => !isRunning(job.status)).length;
 
@@ -96,7 +100,7 @@ export function QueueView() {
         cancelLabel: "Keep",
       },
     ).catch(() => false);
-    if (approved) await clearCompleted();
+    if (approved) await attempt("Couldn't clear the list", clearCompleted);
   }
 
   return (
@@ -149,7 +153,11 @@ export function QueueView() {
               type="button"
               className="button button--ghost"
               aria-pressed={queuePaused}
-              onClick={() => void setPaused(!queuePaused)}
+              onClick={() =>
+                void attempt(`Couldn't ${queuePaused ? "resume" : "pause"} the queue`, () =>
+                  setPaused(!queuePaused),
+                )
+              }
             >
               {queuePaused ? (
                 <Play aria-hidden="true" />
@@ -182,6 +190,7 @@ export function QueueView() {
                 selected={
                   pickedJobs.length > 0 ? pickedIds.has(job.id) : job.id === selectedId
                 }
+                picking={pickedJobs.length > 0}
                 onSelect={selectJob}
                 onCancel={cancel}
                 onRetry={retry}

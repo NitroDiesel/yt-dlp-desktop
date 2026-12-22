@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
-import type { DownloadJob } from "../../types/contracts";
+import type { AppSettings, DownloadJob } from "../../types/contracts";
 import { JobDetails } from "./JobDetails";
 import { JobRow } from "./JobRow";
 
@@ -150,6 +150,32 @@ describe("JobDetails", () => {
 
     await user.click(screen.getByRole("button", { name: "Open file" }));
     expect(mocks.openJobOutput).toHaveBeenCalledWith("completed-job");
+  });
+
+  it("reports a file that can't be opened", async () => {
+    const user = userEvent.setup();
+    mocks.openJobOutput.mockRejectedValueOnce("The file is no longer there");
+    useAppStore.setState({ queue: [], history: [completedJob], actionError: undefined });
+    render(<JobDetails jobId="completed-job" />);
+
+    await user.click(screen.getByRole("button", { name: "Open file" }));
+    expect(useAppStore.getState().actionError).toBe(
+      "Couldn't open the file. The file is no longer there.",
+    );
+  });
+
+  it("never asks the site for a thumbnail while a proxy is set", () => {
+    useAppStore.setState({ settings: { proxy: "socks5://127.0.0.1:9050" } as AppSettings });
+    renderRow({
+      ...completedJob,
+      request: { ...completedJob.request, thumbnail: "https://i.example/thumb.jpg" },
+    });
+
+    const image = () => document.querySelector(".job-thumb img");
+    expect(image()).toHaveAttribute("src", "thumb://localhost/completed-job");
+    fireEvent.error(image()!);
+    expect(image()).toBeNull();
+    useAppStore.setState({ settings: undefined });
   });
 
   it("shows the saved thumbnail, then the site's image, then the file icon", () => {
