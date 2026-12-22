@@ -1,7 +1,5 @@
 import {
-  useEffect,
   useMemo,
-  useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
@@ -16,6 +14,7 @@ import { Toggle } from "../../components/Toggle";
 import { formatBytes, formatDuration, hostname } from "../../lib/format";
 import { isVideoInPlaylist, linkFromText } from "../../lib/jobs";
 import { validateClipDraft, type ClipDraft } from "../../lib/timecode";
+import { useModalDialog } from "../../lib/useModalDialog";
 import type {
   AudioFormat,
   AudioQuality,
@@ -132,6 +131,28 @@ const defaultOptions: DownloadOptions = {
   embedThumbnail: false,
   customArguments: [],
 };
+
+/** Filters that are offered, and sent, only for playlists and channels. */
+const noPlaylistFilters = {
+  playlistItems: undefined,
+  playlistOrder: undefined,
+  dateAfter: undefined,
+  dateBefore: undefined,
+  minFilesizeMb: undefined,
+  maxFilesizeMb: undefined,
+  minDurationSeconds: undefined,
+  skipLive: undefined,
+  maxDownloads: undefined,
+  sleepInterval: undefined,
+} satisfies Partial<DownloadOptions>;
+
+/** Choices made for one link that would be wrong, or fail, for another. */
+const noLinkChoices = {
+  ...noPlaylistFilters,
+  audioLanguage: undefined,
+  liveFromStart: undefined,
+  referer: undefined,
+} satisfies Partial<DownloadOptions>;
 
 const hasCodec = (codec?: string) => Boolean(codec && codec !== "none");
 
@@ -325,6 +346,41 @@ function VideoCodec({
   );
 }
 
+const parseLanguages = (text: string) =>
+  text
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+
+/**
+ * Comma-separated subtitle languages. Keeps the text as typed, since rebuilding it
+ * from the parsed list would drop a comma or space the moment it is entered.
+ */
+function LanguageList({
+  id,
+  languages,
+  onChange,
+}: {
+  id: string;
+  languages: string[];
+  onChange: (languages: string[]) => void;
+}) {
+  const [text, setText] = useState("");
+  const listed = languages.join(", ");
+  return (
+    <input
+      id={id}
+      placeholder="Languages, for example en.*, ja (empty means English)"
+      value={parseLanguages(text).join(", ") === listed ? text : listed}
+      onChange={(event) => {
+        setText(event.target.value);
+        onChange(parseLanguages(event.target.value));
+      }}
+      onBlur={() => setText(listed)}
+    />
+  );
+}
+
 /** Every yt-dlp feature the app supports, as controls instead of typed flags. */
 function AdvancedOptions({
   options,
@@ -430,18 +486,10 @@ function AdvancedOptions({
                     ))}
                   </div>
                 )}
-                <input
+                <LanguageList
                   id="subtitle-languages"
-                  placeholder="Languages, for example en.*, ja (empty means English)"
-                  value={options.subtitleLanguages.join(", ")}
-                  onChange={(event) =>
-                    set({
-                      subtitleLanguages: event.target.value
-                        .split(",")
-                        .map((item) => item.trim())
-                        .filter(Boolean),
-                    })
-                  }
+                  languages={options.subtitleLanguages}
+                  onChange={(languages) => set({ subtitleLanguages: languages })}
                 />
                 <div className="inline-field">
                   <span>Save as</span>
@@ -787,30 +835,47 @@ function AdvancedOptions({
  * Uses the native <dialog> for focus trapping, Escape, and the top layer.
  */
 export function NewDownloadDialog() {
-  const { settings, dependencies, hardwareAcceleration, probe, isAnalyzing, analyzeError, draftUrl } =
-    useAppStore(
-      useShallow((state) => ({
-        settings: state.settings,
-        dependencies: state.dependencies,
-        hardwareAcceleration: state.hardwareAcceleration,
-        probe: state.probe,
-        isAnalyzing: state.isAnalyzing,
-        analyzeError: state.analyzeError,
-        draftUrl: state.draftUrl,
-      })),
-    );
-  const { analyze, setDraftUrl, enqueue, rememberDownloadDirectory, closeNewDownload, showSettings } =
-    useAppStore(
-      useShallow((state) => ({
-        analyze: state.analyze,
-        setDraftUrl: state.setDraftUrl,
-        enqueue: state.enqueue,
-        rememberDownloadDirectory: state.rememberDownloadDirectory,
-        closeNewDownload: state.closeNewDownload,
-        showSettings: state.showSettings,
-      })),
-    );
-  const dialogRef = useRef<HTMLDialogElement>(null);
+  const {
+    settings,
+    dependencies,
+    hardwareAcceleration,
+    probe,
+    isAnalyzing,
+    analyzeError,
+    draftUrl,
+    wholePlaylist,
+  } = useAppStore(
+    useShallow((state) => ({
+      settings: state.settings,
+      dependencies: state.dependencies,
+      hardwareAcceleration: state.hardwareAcceleration,
+      probe: state.probe,
+      isAnalyzing: state.isAnalyzing,
+      analyzeError: state.analyzeError,
+      draftUrl: state.draftUrl,
+      wholePlaylist: state.wholePlaylist,
+    })),
+  );
+  const {
+    analyze,
+    setDraftUrl,
+    setWholePlaylist,
+    enqueue,
+    rememberDownloadDirectory,
+    closeNewDownload,
+    showSettings,
+  } = useAppStore(
+    useShallow((state) => ({
+      analyze: state.analyze,
+      setDraftUrl: state.setDraftUrl,
+      setWholePlaylist: state.setWholePlaylist,
+      enqueue: state.enqueue,
+      rememberDownloadDirectory: state.rememberDownloadDirectory,
+      closeNewDownload: state.closeNewDownload,
+      showSettings: state.showSettings,
+    })),
+  );
+  const dialogRef = useModalDialog();
   const [destination, setDestination] = useState(
     settings?.lastDownloadDirectory ?? settings?.downloadDirectory ?? "",
   );
@@ -821,16 +886,32 @@ export function NewDownloadDialog() {
   });
   const [videoStream, setVideoStream] = useState("");
   const [audioStream, setAudioStream] = useState("");
-  const [filenamePreset, setFilenamePreset] = useState("default");
-  const [wholePlaylist, setWholePlaylist] = useState(false);
+  const [chosenPreset, setFilenamePreset] = useState("default");
   const [clipDraft, setClipDraft] = useState<ClipDraft>();
   const [submitting, setSubmitting] = useState<"now" | "queue">();
   const [submitError, setSubmitError] = useState<string>();
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (dialog && !dialog.open) dialog.showModal();
-  }, []);
+  // Another link starts without the choices made for the one read before it.
+  const link = draftUrl.trim();
+  const [readLink, setReadLink] = useState(probe && link);
+  if (readLink !== undefined && readLink !== link) {
+    setReadLink(probe && link);
+    dropExactStreams();
+    setOptions((current) => ({ ...current, ...noLinkChoices }));
+    if (chosenPreset === "index") setFilenamePreset("default");
+    setClipDraft(undefined);
+    setSubmitError(undefined);
+  } else if (readLink === undefined && probe) {
+    setReadLink(link);
+  }
+
+  // Playlist numbers exist only inside a playlist.
+  const filenamePreset =
+    chosenPreset === "index" && !probe?.isPlaylist ? "default" : chosenPreset;
+  // The window's own requests don't use the proxy, so with one set it loads
+  // nothing from the site.
+  const proxied = Boolean(settings?.proxy?.trim());
+  const thumbnail = proxied ? undefined : probe?.thumbnail;
 
   const ready = (kind: string) =>
     dependencies.some((dependency) => dependency.kind === kind && dependency.status === "available");
@@ -866,7 +947,6 @@ export function NewDownloadDialog() {
   }, [probe?.formats]);
   const lossless = ["best", "flac", "wav"].includes(options.audioFormat);
   const sponsorIncomplete = options.sponsorblock?.categories.length === 0;
-  const link = draftUrl.trim();
   const playlistLink = isVideoInPlaylist(link);
   const audioLanguages = useMemo(
     () => [
@@ -878,6 +958,13 @@ export function NewDownloadDialog() {
     ],
     [probe?.formats],
   );
+
+  /** Format IDs belong to a single video. */
+  function dropExactStreams() {
+    setVideoStream("");
+    setAudioStream("");
+    setOptions((current) => (current.mode === "custom" ? { ...current, mode: "video" } : current));
+  }
 
   function setType(type: "video" | "audio") {
     setOptions({
@@ -898,7 +985,7 @@ export function NewDownloadDialog() {
     setOptions({ ...options, mode: "video", quality });
   }
 
-  function startAnalysis(value = link, whole = wholePlaylist) {
+  function startAnalysis(value = link, whole = useAppStore.getState().wholePlaylist) {
     if (!value || !ytDlpReady) return;
     setClipDraft(undefined);
     if (isVideoInPlaylist(value) && !whole) void analyze(value, true);
@@ -907,6 +994,7 @@ export function NewDownloadDialog() {
 
   function setPlaylistScope(scope: "video" | "playlist") {
     setWholePlaylist(scope === "playlist");
+    dropExactStreams();
     startAnalysis(link, scope === "playlist");
   }
 
@@ -979,6 +1067,7 @@ export function NewDownloadDialog() {
       thumbnail: probe.thumbnail,
       options: {
         ...options,
+        ...(!probe.isPlaylist && noPlaylistFilters),
         customFormat,
         customArguments: [],
         noPlaylist: playlistLink && !wholePlaylist,
@@ -1006,6 +1095,7 @@ export function NewDownloadDialog() {
         event.preventDefault();
         closeNewDownload();
       }}
+      onClose={closeNewDownload}
     >
       <header className="task-dialog__header">
         <h2 id="new-download-title">New download</h2>
@@ -1063,13 +1153,13 @@ export function NewDownloadDialog() {
 
         {probe && (
           <section
-            className={`media-head ${probe.thumbnail ? "media-head--thumb" : ""}`}
+            className={`media-head ${thumbnail ? "media-head--thumb" : ""}`}
             aria-labelledby="media-title"
           >
-            {probe.thumbnail && (
+            {thumbnail && (
               <img
                 className="media-head__thumb"
-                src={probe.thumbnail}
+                src={thumbnail}
                 alt=""
                 decoding="async"
                 referrerPolicy="no-referrer"
@@ -1285,8 +1375,13 @@ export function NewDownloadDialog() {
                 value={clipDraft}
                 durationSeconds={probe.durationSeconds}
                 disabledReason={clipDisabledReason}
-                preview={probe.preview}
-                poster={probe.thumbnail}
+                preview={proxied ? undefined : probe.preview}
+                previewNote={
+                  proxied && probe.preview
+                    ? "No preview while a proxy is set, because the preview would bypass it. The clip still downloads."
+                    : undefined
+                }
+                poster={thumbnail}
                 onChange={setClipDraft}
               />
             </FormRow>
