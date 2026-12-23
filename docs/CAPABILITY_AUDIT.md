@@ -46,7 +46,7 @@ Audited against the local upstream source tree at `D:\Coding2.0\yt-dlp-master`, 
 | Progress | `--newline --progress --progress-template ...` | Parsed from an app-owned sentinel prefix. |
 | Final output | `--print after_move:...` | Used to persist the completed file path. |
 | Automatic GPU conversion | direct `ffmpeg` argv using the first working NVENC or AMF encoder for the requested codec | Default off. Chosen from the "Convert on GPU" group of the Video codec list, which shows codecs the GPU cannot encode as disabled. The provider is never persisted or manually selected. Writes a new MKV; source is removed only after success. |
-| GPU decode | provider-specific hardware decode arguments | Advanced opt-in shown only after a real runtime decode probe; software decode remains the compatibility fallback. |
+| GPU decode | provider-specific hardware decode arguments | Advanced opt-in shown only after a real runtime decode probe; each file is tried first, and software decode takes over for a file the GPU can't decode. |
 
 ## Full option coverage
 

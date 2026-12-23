@@ -666,10 +666,10 @@ impl AppService {
                 };
                 job.finished_at = Some(Utc::now().to_rfc3339());
                 job.error_category = Some(
-                    if matches!(error, AppError::DependencyMissing(_)) {
-                        "dependency_missing"
-                    } else {
-                        "download_failed"
+                    match &error {
+                        AppError::DependencyMissing(_) => "dependency_missing",
+                        AppError::Conversion(_) => "conversion_failed",
+                        _ => "download_failed",
                     }
                     .into(),
                 );

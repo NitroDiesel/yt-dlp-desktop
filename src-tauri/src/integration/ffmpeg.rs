@@ -109,9 +109,7 @@ pub async fn inspect_hardware_acceleration(ffmpeg: Option<&Path>) -> HardwareAcc
             };
             let decode_available = if available && codec == HardwareCodec::H264 {
                 match (decode_backend, probe_file.as_deref()) {
-                    (Some(backend), Some(path)) => {
-                        runtime_decoder_probe(ffmpeg, path, backend).await
-                    }
+                    (Some(backend), Some(path)) => decodes_on_gpu(ffmpeg, path, backend).await,
                     _ => false,
                 }
             } else {
@@ -245,37 +243,35 @@ async fn runtime_encoder_probe(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-async fn runtime_decoder_probe(ffmpeg: &Path, input: &Path, backend: &str) -> bool {
-    let input = input.to_string_lossy();
-    let output_format = if backend == "cuda" { "cuda" } else { "d3d11" };
-    run_probe(
-        ffmpeg,
-        &[
-            "-hide_banner",
-            "-nostdin",
-            "-loglevel",
-            "error",
-            "-hwaccel",
-            backend,
-            "-hwaccel_output_format",
-            output_format,
-            "-i",
-            &input,
-            "-frames:v",
-            "1",
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            "hwdownload,format=nv12",
-            "-f",
-            "null",
-            "-",
-        ],
-    )
-    .await
-    .is_ok_and(|output| output.status.success())
+/// The format of frames decoded by `backend`, which keeps them on the GPU.
+fn hardware_frames(backend: &str) -> &'static str {
+    if backend == "cuda" { "cuda" } else { "d3d11" }
+}
+
+/// Whether `backend` decodes the first frame of `input`. `-xerror` stops at the
+/// first error: without it FFmpeg retries the GPU on every frame of a format the
+/// GPU can't decode, which takes minutes.
+async fn decodes_on_gpu(ffmpeg: &Path, input: &Path, backend: &str) -> bool {
+    let args = [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-xerror",
+        "-hwaccel",
+        backend,
+        "-hwaccel_output_format",
+        hardware_frames(backend),
+        "-i",
+    ]
+    .map(OsStr::new)
+    .into_iter()
+    .chain([input.as_os_str()])
+    .chain(["-frames:v", "1", "-an", "-sn", "-dn", "-f", "null", "-"].map(OsStr::new))
+    .collect::<Vec<_>>();
+    run_probe(ffmpeg, &args)
+        .await
+        .is_ok_and(|output| output.status.success())
 }
 
 fn append_encoder_options(args: &mut Vec<String>, provider: &HardwareEncoderProvider, quality: u8) {
@@ -476,6 +472,21 @@ pub async fn run_hardware_conversion(
     // file name length.
     let temporary = TemporaryFile(parent.join(format!(".{}.part.mkv", Uuid::new_v4())));
     let streams = inspect_streams(ffmpeg, &input).await;
+    let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
+    let diagnostic_state = diagnostics.clone();
+    let diagnostic_events = events.clone();
+    let push_diagnostic = move |line: &str| {
+        let line: String = redact(line).chars().take(1000).collect();
+        let mut lines = diagnostic_state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if lines.len() >= 150 {
+            lines.remove(0);
+        }
+        lines.push(line.clone());
+        let _ = diagnostic_events.send(RunnerEvent::Diagnostic(line));
+    };
+    let push_warning = push_diagnostic.clone();
     let mut command = Command::new(ffmpeg);
     command
         .arg("-hide_banner")
@@ -484,19 +495,28 @@ pub async fn run_hardware_conversion(
         .arg("warning")
         .arg("-y");
     // Frames decoded on the GPU stay there, where they can't be reduced to 8 bits.
-    if options.use_hardware_decode
+    if let Some(backend) = encoder.decode_backend.as_deref()
+        && options.use_hardware_decode
         && encoder.decode_available
         && !needs_8_bit(&streams, &encoder.codec)
     {
-        let backend = encoder
-            .decode_backend
-            .as_deref()
-            .ok_or_else(|| AppError::Process("GPU decoder backend is unavailable".into()))?;
-        command
-            .arg("-hwaccel")
-            .arg(backend)
-            .arg("-hwaccel_output_format")
-            .arg(if backend == "cuda" { "cuda" } else { "d3d11" });
+        // A GPU decodes only some formats, and for some, AV1 among them, FFmpeg
+        // can't fall back to the CPU, so the GPU first tries this file.
+        if decodes_on_gpu(ffmpeg, &input, backend).await {
+            command
+                .arg("-hwaccel")
+                .arg(backend)
+                .arg("-hwaccel_output_format")
+                .arg(hardware_frames(backend));
+        } else {
+            let format = main_video(&streams)
+                .map(|(_, stream)| format!("{} video", stream.codec.to_uppercase()))
+                .unwrap_or_else(|| "this video".into());
+            push_warning(&format!(
+                "This GPU can't decode {format}, so the CPU decodes it and {} encodes it.",
+                encoder.provider.label()
+            ));
+        }
     }
     command.arg("-i").arg(&input);
     let mut encoder_args = Vec::new();
@@ -538,21 +558,6 @@ pub async fn run_hardware_conversion(
         .stderr
         .take()
         .ok_or_else(|| AppError::Process("FFmpeg diagnostic output is unavailable".into()))?;
-    let diagnostics = Arc::new(Mutex::new(Vec::<String>::new()));
-    let diagnostic_state = diagnostics.clone();
-    let diagnostic_events = events.clone();
-    let push_diagnostic = move |line: &str| {
-        let line: String = redact(line).chars().take(1000).collect();
-        let mut lines = diagnostic_state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if lines.len() >= 150 {
-            lines.remove(0);
-        }
-        lines.push(line.clone());
-        let _ = diagnostic_events.send(RunnerEvent::Diagnostic(line));
-    };
-    let push_warning = push_diagnostic.clone();
     let stderr_task = tokio::spawn(read_lines(stderr, move |line| push_diagnostic(&line)));
     let progress_events = events.clone();
     let conversion_stage = format!("{} GPU conversion", encoder.provider.label());
@@ -591,7 +596,7 @@ pub async fn run_hardware_conversion(
         });
     };
     if !status.success() {
-        return Err(AppError::Process(format!(
+        return Err(AppError::Conversion(format!(
             "{} conversion exited with {status}. The original download was kept.",
             encoder.provider.label()
         )));
@@ -844,6 +849,49 @@ At least one output file must be specified";
         }
         assert_ne!(outputs[0], outputs[1]);
         assert!(outputs.iter().all(|output| output.exists()));
+    }
+
+    /// NVIDIA cards before the RTX 30 series encode on the GPU but can't decode
+    /// AV1 there, which is what YouTube often serves. Runs only on a computer
+    /// with a working GPU encoder.
+    #[tokio::test]
+    async fn gpu_conversion_converts_a_video_the_gpu_cannot_decode() {
+        let Some(ffmpeg) = bundled_ffmpeg() else {
+            return;
+        };
+        let info = inspect_hardware_acceleration(Some(&ffmpeg)).await;
+        let Some(encoder) = info.encoder_for(&HardwareCodec::H264) else {
+            return;
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let input = folder.path().join("video.mp4");
+        let status = Command::new(&ffmpeg)
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+            .args(["-f", "lavfi", "-i", "testsrc2=s=320x240:r=10:d=1"])
+            .args(["-c:v", "libsvtav1"])
+            .arg(&input)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        let options = VideoConversionOptions {
+            codec: HardwareCodec::H264,
+            quality: 30,
+            use_hardware_decode: true,
+        };
+        let (events, _receiver) = tokio::sync::mpsc::unbounded_channel();
+        let outcome = run_hardware_conversion(
+            &ffmpeg,
+            &input,
+            false,
+            &options,
+            encoder,
+            CancellationToken::new(),
+            events,
+        )
+        .await
+        .unwrap();
+        assert!(outcome.output_path.exists());
     }
 
     #[tokio::test]
