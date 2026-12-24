@@ -269,7 +269,16 @@ fn classify_probe_error(stderr: &str) -> AppError {
         .lines()
         .rfind(|line| line.trim_start().starts_with("ERROR:"))
         .unwrap_or(stderr);
-    let lower = failure.to_lowercase();
+    let mut lower = failure.to_lowercase();
+    // YouTube can put the player request's status only in the retry warnings.
+    if lower.contains("failed to extract any player response")
+        && !lower.contains("http error")
+        && let Some(warning) = stderr
+            .lines()
+            .rfind(|line| line.trim_start().starts_with("WARNING:") && line.contains("HTTP Error"))
+    {
+        lower = warning.to_lowercase();
+    }
     let message = if lower.contains("http error 404") {
         "The site couldn't find this media (HTTP 404). Check the link."
     } else if lower.contains("http error 429") {
@@ -349,6 +358,14 @@ pub fn redact(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_player_response_uses_the_last_http_warning() {
+        let error = classify_probe_error(
+            "WARNING: HTTP Error 403\nWARNING: HTTP Error 429\nERROR: [youtube] Failed to extract any player response.",
+        );
+        assert!(error.to_string().contains("HTTP 429"));
+    }
 
     #[test]
     fn retry_warnings_do_not_mask_the_final_sign_in_error() {
