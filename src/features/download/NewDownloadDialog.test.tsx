@@ -118,6 +118,24 @@ describe("NewDownloadDialog", () => {
       useAppStore.setState({ probe: { ...probe, url, ...next } });
     });
 
+  it("accepts typing immediately after WebKit focuses the first dialog button", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ probe: undefined });
+    const show = vi.spyOn(HTMLDialogElement.prototype, "showModal").mockImplementationOnce(
+      function (this: HTMLDialogElement) {
+        this.open = true;
+        this.querySelector("button")?.focus();
+      },
+    );
+    try {
+      render(<NewDownloadDialog />);
+    } finally {
+      show.mockRestore();
+    }
+    await user.keyboard(probe.url);
+    expect(screen.getByRole("textbox", { name: /channel link/ })).toHaveValue(probe.url);
+  });
+
   it("shows task-level choices and progressively reveals advanced settings", async () => {
     const user = userEvent.setup();
     render(<NewDownloadDialog />);

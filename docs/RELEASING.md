@@ -31,7 +31,7 @@ Use `./scripts/prepare-sidecars.sh <rust-target>` on macOS/Linux and replace the
 | Windows 10 22H2/11 x64 | `x86_64-pc-windows-msvc` | NSIS `.exe` |
 | macOS 12+ Intel | `x86_64-apple-darwin` | `.dmg`, plus `.app.tar.gz` for updates |
 | macOS 12+ Apple silicon | `aarch64-apple-darwin` | `.dmg`, plus `.app.tar.gz` for updates |
-| Linux x64, glibc 2.28+ | `x86_64-unknown-linux-gnu` | `.deb`, AppImage |
+| Linux x64, glibc 2.39+ (Ubuntu 24.04 build host) | `x86_64-unknown-linux-gnu` | `.deb`, AppImage |
 
 The `Package smoke` workflow creates unsigned internal artifacts on demand and on `main`. The `Release` workflow is tag-only and protected by the `release` GitHub environment. After every platform package and the FFmpeg source-materials archive succeed, it publishes a stable release with generated notes, checksums, build-provenance attestations, and installers. Until Windows Authenticode and Apple signing/notarization credentials are configured, release notes must clearly warn that operating systems may show an unknown-publisher prompt.
 

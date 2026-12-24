@@ -62,7 +62,9 @@ Download the package for your system from the [latest release](https://github.co
 | Windows 10 or 11, x64 | `x64-setup.exe` |
 | macOS 12 or newer, Apple silicon | `aarch64.dmg` |
 | macOS 12 or newer, Intel | `x64.dmg` |
-| Linux x64 | `amd64.deb` for Debian and Ubuntu, `amd64.AppImage` for other distributions |
+| Linux x64 with glibc 2.39 or newer (e.g. Ubuntu 24.04) | `amd64.deb` for Debian and Ubuntu, `amd64.AppImage` for other distributions |
+
+The AppImage uses the system's glibc. On Ubuntu 22.04, build from source using the Develop instructions below.
 
 Everything needed for downloading is included. Custom tool paths in **Settings → Download engine** are optional. From version 1.1.0 the app updates itself; turn that off in **Settings → Updates**.
 

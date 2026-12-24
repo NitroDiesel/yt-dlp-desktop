@@ -1,5 +1,6 @@
 import {
   useMemo,
+  useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
@@ -875,7 +876,8 @@ export function NewDownloadDialog() {
       showSettings: state.showSettings,
     })),
   );
-  const dialogRef = useModalDialog();
+  const linkRef = useRef<HTMLTextAreaElement>(null);
+  const dialogRef = useModalDialog(linkRef);
   const [destination, setDestination] = useState(
     settings?.lastDownloadDirectory ?? settings?.downloadDirectory ?? "",
   );
@@ -1114,7 +1116,7 @@ export function NewDownloadDialog() {
         <textarea
           className="link-box"
           rows={3}
-          autoFocus
+          ref={linkRef}
           spellCheck={false}
           aria-label="Video, playlist, or channel link"
           placeholder="Paste a video, playlist, or channel link"
