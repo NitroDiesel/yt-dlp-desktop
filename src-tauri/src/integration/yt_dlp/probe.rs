@@ -264,7 +264,12 @@ fn number_u32(value: &Value, key: &str) -> Option<u32> {
         .map(|v| v.min(u32::MAX as u64) as u32)
 }
 fn classify_probe_error(stderr: &str) -> AppError {
-    let lower = stderr.to_lowercase();
+    // Earlier retries can warn about a different HTTP failure.
+    let failure = stderr
+        .lines()
+        .rfind(|line| line.trim_start().starts_with("ERROR:"))
+        .unwrap_or(stderr);
+    let lower = failure.to_lowercase();
     let message = if lower.contains("http error 404") {
         "The site couldn't find this media (HTTP 404). Check the link."
     } else if lower.contains("http error 429") {
@@ -344,6 +349,14 @@ pub fn redact(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_warnings_do_not_mask_the_final_sign_in_error() {
+        let error = classify_probe_error(
+            "WARNING: HTTP Error 404\nWARNING: HTTP Error 429\nERROR: Sign in to view this video",
+        );
+        assert!(error.to_string().contains("browser cookies"));
+    }
 
     #[test]
     fn analysis_errors_report_the_site_response_without_exposing_the_link() {
