@@ -88,8 +88,8 @@ pub async fn probe(
         }
     };
     let (stdout, stderr) = (drain(pid, stdout_task).await, drain(pid, stderr_task).await);
-    let status = status.map_err(|message| AppError::Process(message.into()))?;
-    let unfinished = || AppError::Process("yt-dlp did not finish its output".into());
+    let status = status.map_err(|message| AppError::Analysis(message.into()))?;
+    let unfinished = || AppError::Analysis("yt-dlp did not finish its output".into());
     let (stdout, stdout_truncated) = stdout.ok_or_else(unfinished)??;
     let (stderr, _) = stderr.ok_or_else(unfinished)??;
     if stdout_truncated {
@@ -99,7 +99,7 @@ pub async fn probe(
     }
     if !status.success() {
         let stderr = redact(&String::from_utf8_lossy(&stderr));
-        return Err(AppError::Process(classify_probe_error(&stderr)));
+        return Err(classify_probe_error(&stderr));
     }
     let value: Value = serde_json::from_slice(&stdout)?;
     Ok(from_json(value, url, &String::from_utf8_lossy(&stderr)))
@@ -263,19 +263,40 @@ fn number_u32(value: &Value, key: &str) -> Option<u32> {
         .and_then(Value::as_u64)
         .map(|v| v.min(u32::MAX as u64) as u32)
 }
-fn classify_probe_error(stderr: &str) -> String {
-    let lower = stderr.to_lowercase();
-    if lower.contains("unsupported url") {
-        "This site or link is not supported".into()
-    } else if lower.contains("private") || lower.contains("sign in") || lower.contains("login") {
-        "This media requires authentication. Configure browser cookies in Settings.".into()
-    } else if lower.contains("not available") || lower.contains("unavailable") {
-        "This media is unavailable".into()
-    } else if lower.contains("timed out") || lower.contains("network") {
-        "The network request failed or timed out".into()
-    } else {
-        "yt-dlp could not analyze this link. It may need an update.".into()
+fn classify_probe_error(stderr: &str) -> AppError {
+    // Earlier retries can warn about a different HTTP failure.
+    let failure = stderr
+        .lines()
+        .rfind(|line| line.trim_start().starts_with("ERROR:"))
+        .unwrap_or(stderr);
+    let mut lower = failure.to_lowercase();
+    // YouTube can put the player request's status only in the retry warnings.
+    if lower.contains("failed to extract any player response")
+        && !lower.contains("http error")
+        && let Some(warning) = stderr
+            .lines()
+            .rfind(|line| line.trim_start().starts_with("WARNING:") && line.contains("HTTP Error"))
+    {
+        lower = warning.to_lowercase();
     }
+    let message = if lower.contains("http error 404") {
+        "The site couldn't find this media (HTTP 404). Check the link."
+    } else if lower.contains("http error 429") {
+        "The site received too many requests (HTTP 429). Try again later."
+    } else if lower.contains("unsupported url") {
+        "This site or link is not supported"
+    } else if lower.contains("private") || lower.contains("sign in") || lower.contains("login") {
+        "This media requires authentication. Configure browser cookies in Settings."
+    } else if lower.contains("http error 403") {
+        "The site denied access to this media (HTTP 403)."
+    } else if lower.contains("not available") || lower.contains("unavailable") {
+        "This media is unavailable"
+    } else if lower.contains("timed out") || lower.contains("network") {
+        "The network request failed or timed out"
+    } else {
+        "yt-dlp could not analyze this link. Check the link or try again later."
+    };
+    AppError::Analysis(message.into())
 }
 pub fn redact(value: &str) -> String {
     static URL_CREDENTIALS: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -337,6 +358,40 @@ pub fn redact(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_player_response_uses_the_last_http_warning() {
+        let error = classify_probe_error(
+            "WARNING: HTTP Error 403\nWARNING: HTTP Error 429\nERROR: [youtube] Failed to extract any player response.",
+        );
+        assert!(error.to_string().contains("HTTP 429"));
+    }
+
+    #[test]
+    fn retry_warnings_do_not_mask_the_final_sign_in_error() {
+        let error = classify_probe_error(
+            "WARNING: HTTP Error 404\nWARNING: HTTP Error 429\nERROR: Sign in to view this video",
+        );
+        assert!(error.to_string().contains("browser cookies"));
+    }
+
+    #[test]
+    fn analysis_errors_report_the_site_response_without_exposing_the_link() {
+        for status in [403, 404, 429] {
+            let error = classify_probe_error(&format!(
+                "ERROR: [generic] Unable to download webpage: HTTP Error {status} https://example.org/video"
+            ));
+            let displayed = error.to_string();
+            assert!(displayed.contains(&format!("HTTP {status}")));
+            assert!(!displayed.contains("example.org"));
+            assert!(!displayed.contains("could not be started"));
+        }
+        assert!(matches!(
+            classify_probe_error("unknown"),
+            AppError::Analysis(_)
+        ));
+    }
+
     #[test]
     fn redacts_proxy_and_query_secrets() {
         let value =

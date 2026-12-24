@@ -9,6 +9,8 @@ pub enum AppError {
     DependencyMissing(String),
     #[error("The download engine could not be started: {0}")]
     Process(String),
+    #[error("{0}")]
+    Analysis(String),
     /// GPU conversion failed after the download finished.
     #[error("{0}")]
     Conversion(String),
