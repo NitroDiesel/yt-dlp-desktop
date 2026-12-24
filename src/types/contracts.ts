@@ -181,7 +181,7 @@ export type AccentColor = "blue" | "violet" | "pink" | "graphite";
 
 export interface AppSettings {
   downloadDirectory: string;
-  lastDownloadDirectory?: string;
+  lastDownloadDirectory?: string | null;
   filenameTemplate: string;
   defaultMode: MediaMode;
   defaultQuality: string;

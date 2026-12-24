@@ -118,22 +118,19 @@ describe("NewDownloadDialog", () => {
       useAppStore.setState({ probe: { ...probe, url, ...next } });
     });
 
-  it("accepts typing immediately after WebKit focuses the first dialog button", async () => {
+  it("accepts typing immediately after the native dialog opens", async () => {
     const user = userEvent.setup();
     useAppStore.setState({ probe: undefined });
-    const show = vi.spyOn(HTMLDialogElement.prototype, "showModal").mockImplementationOnce(
+    const showModal = vi.spyOn(HTMLDialogElement.prototype, "showModal").mockImplementationOnce(
       function (this: HTMLDialogElement) {
         this.open = true;
         this.querySelector("button")?.focus();
       },
     );
-    try {
-      render(<NewDownloadDialog />);
-    } finally {
-      show.mockRestore();
-    }
-    await user.keyboard(probe.url);
-    expect(screen.getByRole("textbox", { name: /channel link/ })).toHaveValue(probe.url);
+    render(<NewDownloadDialog />);
+    showModal.mockRestore();
+    await user.keyboard("https://example.com");
+    expect(screen.getByRole("textbox", { name: /channel link/ })).toHaveValue("https://example.com");
   });
 
   it("shows task-level choices and progressively reveals advanced settings", async () => {

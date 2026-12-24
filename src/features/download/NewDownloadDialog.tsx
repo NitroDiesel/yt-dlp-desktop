@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -876,8 +877,12 @@ export function NewDownloadDialog() {
       showSettings: state.showSettings,
     })),
   );
+  const dialogRef = useModalDialog();
   const linkRef = useRef<HTMLTextAreaElement>(null);
-  const dialogRef = useModalDialog(linkRef);
+  // showModal moves focus to Close after React's mount-time autofocus.
+  useEffect(() => {
+    linkRef.current?.focus({ preventScroll: true });
+  }, []);
   const [destination, setDestination] = useState(
     settings?.lastDownloadDirectory ?? settings?.downloadDirectory ?? "",
   );

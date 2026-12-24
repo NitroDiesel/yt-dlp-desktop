@@ -316,18 +316,19 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (mode === "toggle") {
       if (current.has(jobId)) current.delete(jobId);
       else current.add(jobId);
-      set({ picked: order.filter((id) => current.has(id)), pickAnchor: jobId });
+      set({ inspector: null, picked: order.filter((id) => current.has(id)), pickAnchor: jobId });
       return;
     }
     const from = order.indexOf(pickAnchor ?? open ?? jobId);
     const to = order.indexOf(jobId);
     const start = from < 0 ? to : Math.min(from, to);
     const end = from < 0 ? to : Math.max(from, to);
-    set({ picked: order.slice(start, end + 1) });
+    set({ inspector: null, picked: order.slice(start, end + 1), pickAnchor: order[from] ?? jobId });
   },
   pickAll: () => {
     const { queue, history, filter } = get();
-    set({ picked: visibleDownloads(queue, history, filter).map((job) => job.id) });
+    const picked = visibleDownloads(queue, history, filter).map((job) => job.id);
+    if (picked.length) set({ inspector: null, picked });
   },
   clearPicked: () => set({ picked: [] }),
   closeInspector: () => set({ inspector: null }),
