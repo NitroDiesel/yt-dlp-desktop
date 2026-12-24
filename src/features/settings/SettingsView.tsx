@@ -400,7 +400,11 @@ export function SettingsView() {
     });
     if (value) {
       // A per-download choice otherwise takes precedence over the new default.
-      setDraft({ ...current, downloadDirectory: value, lastDownloadDirectory: undefined });
+      setDraft({
+        ...current,
+        downloadDirectory: value,
+        ...(current.lastDownloadDirectory && { lastDownloadDirectory: null }),
+      });
       setSaveState("idle");
     }
   }

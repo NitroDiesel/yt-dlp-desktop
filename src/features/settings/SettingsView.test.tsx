@@ -113,8 +113,17 @@ describe("SettingsView", () => {
     expect(useAppStore.getState().saveSettings).toHaveBeenCalledWith({
       ...settings,
       downloadDirectory: "D:\\New",
-      lastDownloadDirectory: undefined,
+      lastDownloadDirectory: null,
     });
+  });
+
+  it("keeps the saved state when reselecting the default without an override", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ settings: { ...settings, lastDownloadDirectory: null } });
+    dialogMocks.open.mockResolvedValueOnce(settings.downloadDirectory);
+    render(<SettingsView />);
+    await user.click(screen.getByText(settings.downloadDirectory));
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
   });
 
   it("keeps edits when the Windows discard prompt fails to open", async () => {
