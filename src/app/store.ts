@@ -327,7 +327,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   pickAll: () => {
     const { queue, history, filter } = get();
-    set({ inspector: null, picked: visibleDownloads(queue, history, filter).map((job) => job.id) });
+    const picked = visibleDownloads(queue, history, filter).map((job) => job.id);
+    if (picked.length) set({ inspector: null, picked });
   },
   clearPicked: () => set({ picked: [] }),
   closeInspector: () => set({ inspector: null }),

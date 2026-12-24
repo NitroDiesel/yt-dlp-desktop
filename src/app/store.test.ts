@@ -264,6 +264,14 @@ describe("Selecting several downloads", () => {
 
   const picked = () => useAppStore.getState().picked;
 
+  it("keeps details open when the current filter has nothing to select", () => {
+    const { selectJob, pickAll } = useAppStore.getState();
+    selectJob("c");
+    useAppStore.setState({ filter: "downloading" });
+    pickAll();
+    expect(useAppStore.getState().inspector).toEqual({ kind: "job", id: "c" });
+  });
+
   it("adds rows with Ctrl-click, starting from the open row, and drops them again", () => {
     const { selectJob } = useAppStore.getState();
     selectJob("c");
