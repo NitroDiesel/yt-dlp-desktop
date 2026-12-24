@@ -377,7 +377,7 @@ export function SettingsView() {
         kind: "warning",
         okLabel: "Discard",
         cancelLabel: "Keep editing",
-      }).catch(() => true);
+      }).catch(() => false);
       askingToDiscard.current = false;
       if (!discard) return;
     }
@@ -398,7 +398,11 @@ export function SettingsView() {
       multiple: false,
       defaultPath: current.downloadDirectory || undefined,
     });
-    if (value) set("downloadDirectory", value);
+    if (value) {
+      // A per-download choice otherwise takes precedence over the new default.
+      setDraft({ ...current, downloadDirectory: value, lastDownloadDirectory: undefined });
+      setSaveState("idle");
+    }
   }
 
   async function chooseExecutable(kind: DependencyInfo["kind"]) {

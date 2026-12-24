@@ -1,5 +1,7 @@
 import {
+  useEffect,
   useMemo,
+  useRef,
   useState,
   type ClipboardEvent,
   type KeyboardEvent,
@@ -876,6 +878,11 @@ export function NewDownloadDialog() {
     })),
   );
   const dialogRef = useModalDialog();
+  const linkRef = useRef<HTMLTextAreaElement>(null);
+  // showModal moves focus to Close after React's mount-time autofocus.
+  useEffect(() => {
+    linkRef.current?.focus({ preventScroll: true });
+  }, []);
   const [destination, setDestination] = useState(
     settings?.lastDownloadDirectory ?? settings?.downloadDirectory ?? "",
   );
@@ -1114,7 +1121,7 @@ export function NewDownloadDialog() {
         <textarea
           className="link-box"
           rows={3}
-          autoFocus
+          ref={linkRef}
           spellCheck={false}
           aria-label="Video, playlist, or channel link"
           placeholder="Paste a video, playlist, or channel link"

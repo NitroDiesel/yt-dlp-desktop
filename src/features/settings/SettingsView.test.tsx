@@ -103,6 +103,30 @@ describe("SettingsView", () => {
     replacementButtons.forEach((button) => expect(button).toBeVisible());
   });
 
+  it("uses a newly chosen default even after remembering a per-download folder", async () => {
+    const user = userEvent.setup();
+    useAppStore.setState({ settings: { ...settings, lastDownloadDirectory: "D:\\Old" } });
+    dialogMocks.open.mockResolvedValueOnce("D:\\New");
+    render(<SettingsView />);
+    await user.click(screen.getByText(settings.downloadDirectory));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(useAppStore.getState().saveSettings).toHaveBeenCalledWith({
+      ...settings,
+      downloadDirectory: "D:\\New",
+      lastDownloadDirectory: undefined,
+    });
+  });
+
+  it("keeps edits when the Windows discard prompt fails to open", async () => {
+    const user = userEvent.setup();
+    dialogMocks.confirm.mockRejectedValueOnce(new Error("Dialog unavailable"));
+    render(<SettingsView />);
+    await user.type(screen.getByLabelText("Filename template"), "x");
+    await user.click(screen.getByRole("button", { name: "Close settings" }));
+    expect(useAppStore.getState().settingsOpen).toBe(true);
+    expect(screen.getByLabelText("Filename template")).toHaveValue(settings.filenameTemplate + "x");
+  });
+
   it("saves edits only when asked and can discard them", async () => {
     const user = userEvent.setup();
     const saveSettings = vi.fn().mockResolvedValue(undefined);

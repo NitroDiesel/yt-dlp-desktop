@@ -253,6 +253,15 @@ describe("Selecting several downloads", () => {
     });
   });
 
+  it.each(["toggle", "range", "all"] as const)("closes details so bulk controls stay accessible (%s)", (mode) => {
+    const { selectJob, pickAll } = useAppStore.getState();
+    selectJob("c");
+    if (mode === "all") pickAll();
+    else selectJob("a", mode);
+    expect(picked()).toContain("c");
+    expect(useAppStore.getState().inspector).toBeNull();
+  });
+
   const picked = () => useAppStore.getState().picked;
 
   it("adds rows with Ctrl-click, starting from the open row, and drops them again", () => {
