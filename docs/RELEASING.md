@@ -8,6 +8,8 @@ Releases are numbered from 1.0.0 (v0.1.0 to v0.1.14 came before and stay as publ
 
 Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in `packaging/components.json`. Updating any component requires reviewing its release notes and license notices, independently calculating every asset hash, preserving a durable corresponding-source path, running the fake-process integration suite, and completing installation/download/cancellation smoke tests on each platform.
 
+The last Release job, `verify-published`, checks that the release is stable and latest, that every expected file is there and nothing else, and that checksums, `latest.json`, update signatures and provenance match. After editing the release notes, run `node scripts/verify-release.mjs v<version>` to repeat everything except provenance in a few seconds, without downloading an installer. When a package is added or renamed, update that script.
+
 ## Local verification
 
 ```powershell
