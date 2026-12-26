@@ -35,8 +35,8 @@ A fresh installation must be ready to use. yt-dlp, Deno, FFmpeg, and FFprobe shi
 
 A debug build folder takes about 3 GB and grows with stale files, and every push to a pull request runs four native jobs. macOS runners are often in short supply.
 
-- Reuse one Cargo target folder across worktrees and sessions. If the drive is short on space, set `CARGO_TARGET_DIR` to a folder on another drive, set `CARGO_INCREMENTAL=0` for one-off builds, and delete that folder when the work is done.
-- While editing, run only the tests for what you changed: `pnpm exec vitest run <file>` or `cargo test --manifest-path src-tauri/Cargo.toml <name>`. Run every README check once, before opening the pull request.
+- Reuse one Cargo target folder across worktrees and sessions. If the drive is short on space, set `CARGO_TARGET_DIR` to a folder on another drive and delete it when the work is done. Don't put it in the system temp folder, where cleanup can delete files during a build. Leave incremental builds on: `CARGO_INCREMENTAL=0` makes every rebuild two to three times slower.
+- While editing, run only the tests for what you changed: `pnpm exec vitest run <file>` or `cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib <name>`. Run every README check once, before opening the pull request.
 - Run one Cargo build at a time. Give subagents reading or editing work and build once after combining their changes.
 - Push finished commits together instead of one at a time.
 - A macOS job cancelled after about 15 minutes with no steps never got a runner. Re-run it with `gh run rerun <run-id> --failed`, not the whole workflow.
