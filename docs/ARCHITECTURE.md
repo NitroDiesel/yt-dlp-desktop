@@ -42,6 +42,8 @@ Application service ───── Queue scheduler
 7. Optional GPU conversion re-checks the driver, automatically selects a working NVENC or AMF encoder for the requested codec, and writes a unique temporary MKV beside the source. The main video is encoded; audio, subtitles, cover images, and attachments are copied, except that MP4 text subtitles become SRT, data streams are dropped (Matroska can't hold either), and 10-bit video is reduced to 8 bits for H.264. The output takes the first free name and never replaces a file. The source is removed only after the GPU output is finalized and only if this job downloaded it; if it can't be deleted, the job still completes with a warning in its details. Failures and cancellation preserve the source and remove the temporary file.
 8. Output paths are accepted only from successful child-process output, persisted, and used for open, reveal, and delete actions.
 
+Queue moves run in click order. The swap transaction returns only waiting job IDs in queue order. The UI reorders matching rows in its current list, preserving progress events, additions and removals that arrived during the move.
+
 ### Output files
 
 A new job never reuses, changes, or replaces a file it didn't create, unless **Replace a file that already exists** is on. yt-dlp alone can't guarantee that: it accepts an existing file with the right name as the finished download, post-processes it in place, and deletes it as the source of an audio conversion.

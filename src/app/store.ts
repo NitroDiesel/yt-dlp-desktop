@@ -173,6 +173,19 @@ function placeJob(queue: DownloadJob[], job: DownloadJob, first: boolean): Downl
   return first ? [newest, ...others] : [...others, newest];
 }
 
+/** Refill only the slots shared by the reply and the current queue. A job
+ * may have started, disappeared or arrived while the move was in flight. */
+function applyQueueOrder(queue: DownloadJob[], ids: string[]): DownloadJob[] {
+  const waiting = new Map<string, DownloadJob | undefined>();
+  for (const id of ids) waiting.set(id, undefined);
+  for (const job of queue) {
+    if (waiting.has(job.id)) waiting.set(job.id, job);
+  }
+  const ordered = [...waiting.values()].filter((job) => job !== undefined);
+  let next = 0;
+  return queue.map((job) => (waiting.has(job.id) ? ordered[next++] : job));
+}
+
 /** Runs a download action and shows why it failed above the status bar. */
 export async function attempt(failure: string, action: () => Promise<unknown>): Promise<void> {
   useAppStore.setState({ actionError: undefined });
@@ -184,6 +197,9 @@ export async function attempt(failure: string, action: () => Promise<unknown>): 
 }
 
 let hardwareRequest: Promise<void> | undefined;
+
+// Each move depends on the previous swap. Send them in click order.
+let pendingMove = Promise.resolve();
 
 /** A cancel still on its way, so it can't stop the analysis started after it. */
 let probeCancel: Promise<void> | undefined;
@@ -542,20 +558,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           : state.inspector,
     }));
   },
-  reorder: async (jobId, direction) => {
-    const reordered = await appApi.reorderJob(jobId, direction);
-    // Take the order from the backend but keep the copies events have brought here,
-    // which are at least as new, and jobs added since.
-    set(({ queue }) => {
-      const known = new Map(queue.map((job) => [job.id, job]));
-      const listed = new Set(reordered.map((job) => job.id));
-      return {
-        queue: [
-          ...reordered.map((job) => known.get(job.id) ?? job),
-          ...queue.filter((job) => !listed.has(job.id)),
-        ],
-      };
+  reorder: (jobId, direction) => {
+    const move = pendingMove.then(async () => {
+      const ids = await appApi.reorderJob(jobId, direction);
+      set(({ queue }) => ({ queue: applyQueueOrder(queue, ids) }));
     });
+    pendingMove = move.catch(() => undefined);
+    return move;
   },
   setPaused: async (paused) => {
     await appApi.setQueuePaused(paused);

@@ -199,7 +199,7 @@ export async function installVisualPreview() {
         case "refresh_hardware_acceleration":
           return snapshot.hardwareAcceleration;
         case "reorder_job":
-          return snapshot.queue;
+          return snapshot.queue.filter((job) => job.status === "queued").map((job) => job.id);
         case "save_settings":
         case "remember_download_directory":
           return snapshot.settings;

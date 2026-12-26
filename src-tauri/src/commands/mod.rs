@@ -72,12 +72,11 @@ pub async fn reorder_job(
     service: State<'_, Arc<AppService>>,
     job_id: String,
     direction: String,
-) -> AppResult<Vec<DownloadJob>> {
+) -> AppResult<Vec<String>> {
     if !matches!(direction.as_str(), "up" | "down") {
         return Err(AppError::Validation("Invalid queue direction".into()));
     }
-    service.db.reorder(&job_id, &direction).await?;
-    service.db.queue().await
+    service.db.reorder(&job_id, &direction).await
 }
 #[tauri::command]
 pub async fn set_queue_paused(service: State<'_, Arc<AppService>>, paused: bool) -> AppResult<()> {
