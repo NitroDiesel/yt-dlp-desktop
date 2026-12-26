@@ -27,7 +27,7 @@ Application service ───── Queue scheduler
 - `integration/yt_dlp`: typed argument construction, metadata probing, line protocol parsing, redaction, and the child-process lifecycle.
 - `integration/ffmpeg`: runtime NVENC/AMF capability probes and the cancellation-safe, non-destructive GPU conversion stage.
 - `integration/dependencies`: bundled and explicitly selected custom executable discovery and version checks.
-- `persistence`: migrations and SQLite queries. Migration `0001_initial.sql` is applied from the first release; `0002_app_state.sql` adds a small key-value table for app state that is not a user setting, such as a paused queue.
+- `persistence`: migrations and SQLite queries. Migration `0001_initial.sql` is applied from the first release. Migration `0002_app_state.sql` adds a small key-value table for app state such as a paused queue. Migration `0003_job_indexes.sql` indexes the order of listed queue entries and recorded output paths. A version that does not know a migration already applied to the database refuses to open it.
 - `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI.
 - `commands`: the only Tauri command surface exposed to the frontend.
 

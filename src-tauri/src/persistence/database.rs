@@ -99,9 +99,18 @@ impl Database {
         sqlx::query(DELETE_UNLISTED)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE jobs SET queue_position=(SELECT ordered.position FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY queue_position, created_at) - 1 AS position FROM jobs WHERE in_queue=1) AS ordered WHERE ordered.id=jobs.id) WHERE in_queue=1")
-            .execute(&mut *transaction)
-            .await?;
+        // Read the old positions in queue order and only rewrite changed entries.
+        sqlx::query(
+            "UPDATE jobs SET queue_position = ordered.position
+             FROM (
+                 SELECT rowid AS job_row, queue_position AS old_position,
+                        ROW_NUMBER() OVER (ORDER BY queue_position, created_at) - 1 AS position
+                 FROM jobs WHERE in_queue = 1
+             ) AS ordered
+             WHERE jobs.rowid = ordered.job_row AND ordered.old_position <> ordered.position",
+        )
+        .execute(&mut *transaction)
+        .await?;
         transaction.commit().await?;
         Ok(())
     }
@@ -206,7 +215,8 @@ impl Database {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(DELETE_UNLISTED)
+        sqlx::query(DELETE_UNLISTED_JOB)
+            .bind(id)
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -239,7 +249,8 @@ impl Database {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(DELETE_UNLISTED)
+        sqlx::query(DELETE_UNLISTED_JOB)
+            .bind(id)
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -286,6 +297,7 @@ impl Database {
 /// Downloads in neither the queue list nor history. Running downloads are always
 /// listed, so deleting these never touches active work.
 const DELETE_UNLISTED: &str = "DELETE FROM jobs WHERE in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
+const DELETE_UNLISTED_JOB: &str = "DELETE FROM jobs WHERE id=? AND in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
 
 const INSERT_FIRST: &str = concat!(
     "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
@@ -471,6 +483,79 @@ mod tests {
 
     fn ids(jobs: &[DownloadJob]) -> Vec<&str> {
         jobs.iter().map(|job| job.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn upgrading_preserves_queue_order_and_history_only_file_references() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.sqlite3");
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::migrate!("./migrations")
+            .run_to(2, &pool)
+            .await
+            .unwrap();
+        let db = Database { pool };
+        let file = "/downloads/video.mp4";
+        for id in ["hidden", "listed"] {
+            let mut done = job(JobStatus::Completed);
+            done.id = id.into();
+            done.output_path = Some(file.into());
+            db.insert_job(&done, false).await.unwrap();
+            db.update_job(&done).await.unwrap();
+        }
+        db.hide_job("hidden").await.unwrap();
+        db.pool.close().await;
+
+        let db = Database::connect(&path).await.unwrap();
+        db.tidy().await.unwrap();
+        db.insert_job(&queued("first"), true).await.unwrap();
+        db.insert_job(&queued("last"), false).await.unwrap();
+        assert_eq!(ids(&db.queue().await.unwrap()), ["first", "listed", "last"]);
+        assert_eq!(ids(&db.next_queued(2).await.unwrap()), ["first", "last"]);
+        assert!(db.output_shared("listed", file).await.unwrap());
+        db.remove_history("hidden").await.unwrap();
+        assert!(!db.output_shared("listed", file).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn single_job_operations_do_not_scan_finished_downloads() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE positions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM positions WHERE n<2048)
+             INSERT INTO jobs(id, request_json, status, progress_json, created_at, queue_position, output_path)
+             SELECT n, '{}', 'completed', '{}', 'now', n, 'file-' || n FROM positions",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Interrupt any statement that takes thousands of SQLite instructions.
+        // This catches a scan without depending on timing or query plan wording.
+        pool.acquire()
+            .await
+            .unwrap()
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(4000, || false);
+        let db = Database { pool };
+        db.insert_job(&queued("first"), true).await.unwrap();
+        db.insert_job(&queued("last"), false).await.unwrap();
+        assert_eq!(ids(&db.next_queued(2).await.unwrap()), ["first", "last"]);
+        assert!(!db.output_shared("1", "file-1").await.unwrap());
+        assert!(db.hide_job("last").await.unwrap());
+        db.remove_history("first").await.unwrap();
     }
 
     #[tokio::test]
