@@ -1,3 +1,5 @@
+// @vitest-environment node
+
 import { describe, expect, it } from "vitest";
 import type { DownloadJob, JobStatus } from "../types/contracts";
 import { countDownloads, linkFromText, mergeDownloads, removableFiles } from "./jobs";

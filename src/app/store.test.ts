@@ -1,6 +1,21 @@
+// @vitest-environment node
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, DownloadJob, DownloadRequest, MediaProbe } from "../types/contracts";
 import { attempt, readyToAutoUpdate, useAppStore } from "./store";
+
+// The store reads the sidebar preference at import time. Keep these tests
+// independent of the Node version and its optional on-disk Web Storage.
+vi.hoisted(() => {
+  vi.stubGlobal("localStorage", undefined);
+});
+
+it("can toggle the sidebar when browser storage is unavailable", () => {
+  expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+  useAppStore.getState().toggleSidebar();
+  expect(useAppStore.getState().sidebarCollapsed).toBe(true);
+  useAppStore.getState().toggleSidebar();
+});
 
 const api = vi.hoisted(() => ({
   analyze: vi.fn(),
