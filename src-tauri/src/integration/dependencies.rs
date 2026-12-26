@@ -42,12 +42,12 @@ impl DependencyManager {
         unix_now().saturating_sub(last) >= ENGINE_UPDATE_INTERVAL.as_secs()
     }
 
-    /// Brings the writable copy of yt-dlp up to date and returns its version.
+    /// Brings the writable copy of yt-dlp up to date.
     /// The copy starts as the bundled build, and is replaced by it whenever the
     /// bundled build is newer. yt-dlp's own updater then fetches the latest
     /// stable release and checks it against the release's SHA2-256SUMS before
     /// swapping it in.
-    pub async fn update_yt_dlp(&self, proxy: Option<&str>) -> AppResult<Option<String>> {
+    pub async fn update_yt_dlp(&self, proxy: Option<&str>) -> AppResult<()> {
         let name = executable_name("yt-dlp");
         let bundled = self.bundled_dir.join(name);
         let managed = self.engine_dir.join(name);
@@ -58,14 +58,20 @@ impl DependencyManager {
         );
         let _ = tokio::fs::remove_file(self.engine_dir.join(format!("{name}.old"))).await;
 
-        let bundled_version = match bundled.is_file() {
-            true => version_of(&bundled).await,
-            false => None,
-        };
-        let managed_version = match managed.is_file() {
-            true => version_of(&managed).await,
-            false => None,
-        };
+        let (bundled_version, managed_version) = tokio::join!(
+            async {
+                match bundled.is_file() {
+                    true => version_of(&bundled).await,
+                    false => None,
+                }
+            },
+            async {
+                match managed.is_file() {
+                    true => version_of(&managed).await,
+                    false => None,
+                }
+            },
+        );
         if let Some(bundled_version) = &bundled_version
             && managed_version
                 .as_deref()
@@ -110,7 +116,7 @@ impl DependencyManager {
                 "yt-dlp could not update: {reason}"
             )));
         }
-        Ok(version_of(&managed).await)
+        Ok(())
     }
 
     /// Version-checks every tool concurrently; yt-dlp's cold start dominates the wall time.
