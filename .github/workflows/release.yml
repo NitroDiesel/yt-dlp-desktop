@@ -259,3 +259,18 @@ jobs:
             artifacts/latest.json
             artifacts/SHA256SUMS-*.txt
             artifacts/yt-dlp-desktop-ffmpeg-source-materials.tar.zst
+
+  # Downloads and verifies every package in about a minute on GitHub's network.
+  verify-published:
+    needs: publish-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Verify the published files, checksums, update manifest and provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/verify-release.mjs "$GITHUB_REF_NAME" --provenance
