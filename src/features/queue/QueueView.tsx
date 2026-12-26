@@ -11,7 +11,7 @@ import {
   type DownloadFilter,
 } from "../../lib/jobs";
 import { modifierKey } from "../../lib/platform";
-import { JobRow } from "./JobRow";
+import { JobList } from "./JobList";
 
 const emptyCopy: Record<DownloadFilter, string> = {
   all: "",
@@ -57,21 +57,15 @@ export function QueueView() {
     })),
   );
   const {
-    selectJob,
     pickAll,
     clearPicked,
-    cancel,
-    retry,
     requestRemove,
     setPaused,
     clearCompleted,
   } = useAppStore(
     useShallow((state) => ({
-      selectJob: state.selectJob,
       pickAll: state.pickAll,
       clearPicked: state.clearPicked,
-      cancel: state.cancel,
-      retry: state.retry,
       requestRemove: state.requestRemove,
       setPaused: state.setPaused,
       clearCompleted: state.clearCompleted,
@@ -182,22 +176,13 @@ export function QueueView() {
         {jobs.length === 0 ? (
           <EmptyDownloads filter={filter} />
         ) : (
-          <ul className="job-list" aria-label={filterLabels[filter]}>
-            {jobs.map((job) => (
-              <JobRow
-                key={job.id}
-                job={job}
-                selected={
-                  pickedJobs.length > 0 ? pickedIds.has(job.id) : job.id === selectedId
-                }
-                picking={pickedJobs.length > 0}
-                onSelect={selectJob}
-                onCancel={cancel}
-                onRetry={retry}
-                onRemove={requestRemove}
-              />
-            ))}
-          </ul>
+          <JobList
+            jobs={jobs}
+            label={filterLabels[filter]}
+            pickedIds={pickedIds}
+            picking={pickedJobs.length > 0}
+            selectedId={selectedId}
+          />
         )}
       </div>
     </div>

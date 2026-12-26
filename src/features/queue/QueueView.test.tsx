@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
 import { AppShell } from "../../components/AppShell";
 import type { DownloadJob } from "../../types/contracts";
@@ -132,5 +132,88 @@ describe("Selecting downloads in the list", () => {
 
     fireEvent.keyDown(window, { key: "Escape" });
     expect(useAppStore.getState().picked).toEqual([]);
+  });
+});
+
+describe("Scrolling a long downloads list", () => {
+  const observers = new Map<Element, ResizeObserverCallback>();
+
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(element: Element) { observers.set(element, this.callback); }
+      unobserve(element: Element) { observers.delete(element); }
+      disconnect() { observers.clear(); }
+    });
+    useAppStore.setState({
+      filter: "all",
+      queue: Array.from({ length: 500 }, (_, i) => download(String(i), "queued", 1)),
+      history: [download("done", "completed", 2)],
+      picked: [],
+      inspector: null,
+    });
+  });
+
+  afterEach(() => {
+    observers.clear();
+    vi.unstubAllGlobals();
+  });
+
+  function renderList() {
+    render(<QueueView />);
+    const list = screen.getByRole("list");
+    const table = list.parentElement!;
+    const row = (index: number) => list.querySelector<HTMLElement>(`[aria-posinset="${index + 1}"]`);
+    const scroll = (y: number) => fireEvent.scroll(table, { target: { scrollTop: y } });
+    return { list, table, row, scroll };
+  }
+
+  it("keeps Tab neighbours and selects across unmounted rows", async () => {
+    const user = userEvent.setup();
+    const { list, row, scroll } = renderList();
+    expect(list.children.length).toBeLessThan(60);
+    expect(row(500)).toHaveAttribute("aria-setsize", "501");
+    expect(row(250)).toBeNull();
+    fireEvent.click(row(4)!.querySelector("button")!);
+    const remove = within(row(4)!).getByRole("button", { name: "Remove" });
+    act(() => remove.focus());
+    scroll(250 * 61);
+    expect(remove).toHaveFocus();
+    expect(row(3)).toBeInTheDocument();
+    await user.tab();
+    expect(row(5)!.querySelector("button")).toHaveFocus();
+    await user.tab({ shift: true });
+    expect(remove).toHaveFocus();
+    fireEvent.click(row(250)!.querySelector("button")!, { shiftKey: true });
+    expect(screen.getByRole("toolbar")).toHaveTextContent("247 selected");
+    expect(row(125)).toBeNull();
+    scroll(125 * 61);
+    expect(row(125)!.querySelector("button")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Select all" }));
+    expect(screen.getByRole("toolbar")).toHaveTextContent("501 selected");
+    act(() => useAppStore.getState().showDownloads("completed"));
+    expect(list.children).toHaveLength(1);
+    expect(list).toHaveTextContent("Video done");
+  });
+
+  it("preserves measured heights in gaps and fills a resized viewport", () => {
+    const { list, table, row, scroll } = renderList();
+    function resize(target: HTMLElement, blockSize: number) {
+      const entry = { target, borderBoxSize: [{ blockSize }] } as unknown as ResizeObserverEntry;
+      act(() => observers.get(target)!([entry], {} as ResizeObserver));
+    }
+    resize(row(3)!, 105);
+    scroll(250 * 61 + 44);
+    expect(row(3)).toBeNull();
+    const gap = list.querySelector<HTMLElement>('[role="presentation"]')!;
+    const skipped = Number(gap.nextElementSibling!.getAttribute("aria-posinset")) - 2;
+    expect(gap.style.height).toBe(`${skipped * 61 + 44}px`);
+    expect(row(280)).toBeNull();
+    Object.defineProperty(table, "clientHeight", { value: 2000 });
+    resize(table, 2000);
+    expect(row(280)).toHaveTextContent("Video 280");
+    scroll(500 * 61);
+    expect(row(480)).toBeInTheDocument();
+    expect(row(500)).toHaveTextContent("Video done");
   });
 });
