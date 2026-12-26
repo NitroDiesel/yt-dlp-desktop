@@ -95,6 +95,8 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets --all-features
 ```
 
+After opening a pull request, `node scripts/ci-wait.mjs <number>` waits for its checks. Add `--status` to print them once. It needs the [GitHub CLI](https://cli.github.com/).
+
 The screenshots in `docs/media` come from the development-only visual preview (`?visual-preview&showcase`, synthetic data). To refresh them after a UI change, run `pnpm dev`, then `CHROME=<path to Chrome or chrome-headless-shell> node scripts/capture-readme-screenshots.mjs`.
 
 ## Design and implementation

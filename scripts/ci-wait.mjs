@@ -1,0 +1,180 @@
+// Waits until every GitHub Actions job of the given pull requests or commits is
+// done, with one request per poll however many are given.
+//
+//   node scripts/ci-wait.mjs 109 110        pull requests
+//   node scripts/ci-wait.mjs main ff7e787   branches or commits
+//   node scripts/ci-wait.mjs v1.2.2         the Release workflow of a version tag
+//   node scripts/ci-wait.mjs --status 109   print once and exit
+//
+// A job that GitHub cancelled because no runner was free is started again.
+// Exit codes: 0 all passed, 1 a job failed or time ran out, 2 bad input,
+// 3 still running (--status only).
+import { execFile } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+
+const POLL_MS = 20_000;
+const TIMEOUT_MS = 90 * 60_000;
+const MAX_RERUNS = 5;
+/** How long a new commit may take to get its first check. */
+const NO_CHECKS_MS = 2 * 60_000;
+/** Workflows start separately, so a commit counts as done only this long after its last job. */
+const SETTLE_MS = 30_000;
+
+const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+const COMMIT = `... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun {
+  name status conclusion completedAt steps(first: 1) { totalCount }
+  checkSuite { status workflowRun { databaseId workflow { name } } }
+} } } } }`;
+
+/** One query for all targets. A number is a pull request, anything else a commit. */
+export function buildQuery(targets) {
+  const fields = targets.map((target, index) =>
+    /^#?\d{1,6}$/.test(target)
+      ? `t${index}: pullRequest(number: ${target.replace("#", "")}) { commits(last: 1) { nodes { commit { ${COMMIT} } } } }`
+      : `t${index}: object(expression: ${JSON.stringify(`${target}^{commit}`)}) { ${COMMIT} }`,
+  );
+  return `query($owner: String!, $repo: String!) { repository(owner: $owner, name: $repo) { ${fields.join("\n")} } }`;
+}
+
+/** The commit of each target, or null for one that doesn't exist. */
+export function readCommits(targets, repository) {
+  return targets.map((_, index) => {
+    const found = repository[`t${index}`];
+    return found?.commits?.nodes[0]?.commit ?? (found?.oid ? found : null);
+  });
+}
+
+/**
+ * A version tag names a commit whose other workflows are long done, so only its
+ * Release run counts.
+ */
+export function workflowOf(target) {
+  return /^v\d+\.\d+\.\d+$/.test(target) ? "Release" : undefined;
+}
+
+/**
+ * Sums up a commit's checks, or those of one workflow. `rerun` lists finished workflow runs whose only
+ * problem is jobs that never got a runner: cancelled without a single step.
+ */
+export function judge(commit, workflow, now = Date.now()) {
+  // Apps outside Actions, such as review bots, can stay pending forever.
+  const checks = (commit.statusCheckRollup?.contexts.nodes ?? []).filter((check) => {
+    const run = check.checkSuite?.workflowRun;
+    return run && (!workflow || run.workflow.name === workflow);
+  });
+  const runs = new Map();
+  for (const check of checks) {
+    const id = check.checkSuite.workflowRun.databaseId;
+    runs.set(id, [...(runs.get(id) ?? []), check]);
+  }
+  const bad = (check) => check.status === "COMPLETED" && !PASSED.has(check.conclusion);
+  const neverStarted = (check) => check.conclusion === "CANCELLED" && check.steps.totalCount === 0;
+  const rerun = [...runs]
+    .filter(([, jobs]) => {
+      const failed = jobs.filter(bad);
+      return (
+        failed.length > 0 &&
+        failed.every(neverStarted) &&
+        jobs.every((job) => job.checkSuite.status === "COMPLETED")
+      );
+    })
+    .map(([id]) => id);
+  const failed = checks.filter((check) => bad(check) && !neverStarted(check)).map((check) => check.name);
+  const noRunner = checks.filter((check) => bad(check) && neverStarted(check)).map((check) => check.name);
+  const pending = checks.filter((check) => check.status !== "COMPLETED").map((check) => check.name);
+  // Between two dependent jobs every check is done but the workflow is not.
+  const running =
+    pending.length > 0 || checks.some((check) => check.checkSuite.status !== "COMPLETED");
+  const last = Math.max(0, ...checks.map((check) => Date.parse(check.completedAt ?? "") || 0));
+  return { total: checks.length, failed, noRunner, pending, rerun, running, settled: now - last > SETTLE_MS };
+}
+
+export function describe(target, commit, result) {
+  const parts = [
+    result.failed.length && `failed: ${result.failed.join("; ")}`,
+    result.noRunner.length && `no runner: ${result.noRunner.join("; ")}`,
+    result.pending.length && `waiting: ${result.pending.join("; ")}`,
+  ].filter(Boolean);
+  const summary =
+    result.total === 0 ? "no checks yet" : result.running ? "running" : `${result.total} checks passed`;
+  return `${target} ${commit.oid.slice(0, 7)}  ${parts.join("  ") || summary}`;
+}
+
+const exec = promisify(execFile);
+const gh = async (...args) => (await exec("gh", args, { maxBuffer: 32 * 1024 * 1024 })).stdout;
+
+async function load(targets) {
+  const args = ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", `query=${buildQuery(targets)}`];
+  let output;
+  try {
+    output = await gh(...args);
+  } catch (error) {
+    // gh exits with an error for an unknown pull request but still prints the rest.
+    if (!error.stdout?.includes('"repository"')) throw error;
+    output = error.stdout;
+  }
+  return readCommits(targets, JSON.parse(output).data.repository);
+}
+
+async function main(args) {
+  const once = args.includes("--status");
+  const targets = args.filter((arg) => arg !== "--status");
+  if (targets.length === 0 || targets.some((target) => target.startsWith("-"))) {
+    console.error("Usage: node scripts/ci-wait.mjs [--status] <pull request, branch, tag or commit>...");
+    return 2;
+  }
+  const started = Date.now();
+  const reruns = new Map();
+  let shown = "";
+  for (;;) {
+    let commits;
+    try {
+      commits = await load(targets);
+    } catch (error) {
+      if (once || Date.now() - started > TIMEOUT_MS) throw error;
+      console.log(`GitHub did not answer, trying again: ${String(error.message).split("\n")[0]}`);
+      await sleep(POLL_MS);
+      continue;
+    }
+    const unknown = targets.filter((_, index) => !commits[index]);
+    if (unknown.length > 0) {
+      console.error(`Not found on GitHub: ${unknown.join(", ")}`);
+      return 2;
+    }
+    const results = commits.map((commit, index) => judge(commit, workflowOf(targets[index])));
+    const report = targets.map((target, index) => describe(target, commits[index], results[index])).join("\n");
+    if (report !== shown) console.log(`${new Date().toLocaleTimeString()}\n${(shown = report)}`);
+
+    const failed = results.some((result) => result.failed.length > 0);
+    const running = results.some((result) => result.running || result.total === 0);
+    if (once) return failed || results.some((result) => result.noRunner.length > 0) ? 1 : running ? 3 : 0;
+
+    const again = [...new Set(results.flatMap((result) => result.rerun))];
+    for (const id of again) {
+      const count = (reruns.get(id) ?? 0) + 1;
+      if (count > MAX_RERUNS) {
+        console.error(`Run ${id} got no runner ${MAX_RERUNS} times in a row.`);
+        return 1;
+      }
+      reruns.set(id, count);
+      console.log(`Run ${id} got no runner, starting it again (${count} of ${MAX_RERUNS})`);
+      await gh("run", "rerun", String(id), "--failed");
+    }
+    if (again.length === 0 && !running && results.every((result) => result.settled)) return failed ? 1 : 0;
+    if (results.some((result) => result.total === 0) && Date.now() - started > NO_CHECKS_MS) {
+      console.error("No checks started. Is there a workflow for this commit?");
+      return 1;
+    }
+    if (Date.now() - started > TIMEOUT_MS) {
+      console.error("Timed out.");
+      return 1;
+    }
+    await sleep(POLL_MS);
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = await main(process.argv.slice(2));
+}
