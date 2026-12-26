@@ -1,9 +1,9 @@
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, exit},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PREFIX: &str = "__YTDLP_GUI__";
@@ -16,8 +16,13 @@ fn main() {
             thread::sleep(Duration::from_millis(100));
         }
     }
-    if scenario.contains("hold-pipes") {
-        thread::sleep(Duration::from_secs(14));
+    if let Some(output) = scenario.strip_prefix("hold-pipes:") {
+        // Until the test deletes the output. The limit is longer than the test
+        // waits, so a runner that waits for this process still fails the test.
+        let started = Instant::now();
+        while Path::new(output).exists() && started.elapsed() < Duration::from_secs(14) {
+            thread::sleep(Duration::from_millis(20));
+        }
         return;
     }
     if scenario.contains("failure") {
@@ -66,7 +71,7 @@ fn main() {
         // The child inherits stdout and stderr and outlives this process.
         #[allow(clippy::zombie_processes)]
         Command::new(std::env::current_exe().unwrap())
-            .arg("hold-pipes")
+            .arg(format!("hold-pipes:{}", output.display()))
             .spawn()
             .unwrap();
     }
