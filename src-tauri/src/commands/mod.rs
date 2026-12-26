@@ -108,7 +108,7 @@ pub async fn refresh_dependencies(
     Ok(service.dependencies().await)
 }
 #[tauri::command]
-pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<Vec<DependencyInfo>> {
+pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.update_engine().await
 }
 #[tauri::command]

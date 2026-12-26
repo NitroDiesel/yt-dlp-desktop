@@ -15,7 +15,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useAppStore } from "../app/store";
+import { engineReady, useAppStore } from "../app/store";
 import appIcon from "../assets/app-icon.svg";
 import {
   countDownloads,
@@ -256,11 +256,7 @@ function StatusBar() {
     useShallow((state) => countDownloads(state.queue, state.history)),
   );
   const queuePaused = useAppStore((state) => state.queuePaused);
-  const engineReady = useAppStore((state) =>
-    state.dependencies.some(
-      (dependency) => dependency.kind === "yt_dlp" && dependency.status === "available",
-    ),
-  );
+  const ready = useAppStore((state) => engineReady(state.dependencies));
   const showSettings = useAppStore((state) => state.showSettings);
 
   return (
@@ -279,12 +275,14 @@ function StatusBar() {
       <UpdatePill running={running} />
       <button
         type="button"
-        className={`engine-pill ${engineReady ? "" : "engine-pill--warning"}`}
+        className={`engine-pill ${ready === false ? "engine-pill--warning" : ""}`}
         onClick={() => showSettings("engine")}
         title="Download engine status. Opens Settings."
       >
-        <span className="engine-pill__dot" aria-hidden="true" />
-        {engineReady ? "Engine ready" : "Engine needs attention"}
+        {ready === undefined ? <RefreshCw aria-hidden="true" size={12} /> : (
+          <span className="engine-pill__dot" aria-hidden="true" />
+        )}
+        {ready === undefined ? "Checking engine…" : ready ? "Engine ready" : "Engine needs attention"}
       </button>
     </footer>
   );

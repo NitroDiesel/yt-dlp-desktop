@@ -256,7 +256,6 @@ export interface AppSnapshot {
   settings: AppSettings;
   queue: DownloadJob[];
   history: DownloadJob[];
-  dependencies: DependencyInfo[];
   hardwareAcceleration: HardwareAccelerationInfo;
   queuePaused: boolean;
 }

@@ -118,6 +118,20 @@ describe("NewDownloadDialog", () => {
       useAppStore.setState({ probe: { ...probe, url, ...next } });
     });
 
+  it("shows a pending check without claiming the engine is missing", () => {
+    useAppStore.setState({ dependencies: undefined, probe: undefined, draftUrl: probe.url });
+    render(<NewDownloadDialog />);
+    expect(screen.getByText(/Checking the download engine/)).toBeVisible();
+    expect(screen.queryByText(/couldn't start/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
+
+    act(() => useAppStore.setState({
+      dependencies: [{ kind: "yt_dlp", status: "missing", source: "not_found" }],
+    }));
+    expect(screen.getByText(/couldn't start/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Settings" })).toBeEnabled();
+  });
+
   it("accepts typing immediately after the native dialog opens", async () => {
     const user = userEvent.setup();
     useAppStore.setState({ probe: undefined });

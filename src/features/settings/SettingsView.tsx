@@ -445,19 +445,23 @@ export function SettingsView() {
     const versionOf = () =>
       useAppStore
         .getState()
-        .dependencies.find((dependency) => dependency.kind === "yt_dlp")
+        .dependencies?.find((dependency) => dependency.kind === "yt_dlp")
         ?.version?.match(/\d[\w.-]*/)?.[0];
     const before = versionOf();
     setEngineUpdate({ state: "updating" });
     try {
       await updateEngine();
       const after = versionOf();
+      if (!after) {
+        setEngineUpdate({ state: "error", message: "Could not verify the updated version. Check again." });
+        return;
+      }
       setEngineUpdate({
         state: "done",
         message:
-          after && after !== before
+          after !== before
             ? `Updated yt-dlp to ${after}.`
-            : `yt-dlp ${after ?? ""} is the latest version.`.replace("  ", " "),
+            : `yt-dlp ${after} is the latest version.`,
       });
     } catch (error) {
       setEngineUpdate({ state: "error", message: String(error) });
@@ -806,7 +810,11 @@ export function SettingsView() {
           </button>
         }
       >
-        {dependencies.map((dependency) => (
+        {!dependencies && <div className="settings-row" role="status">Checking the download engine…</div>}
+        {dependencies?.length === 0 && (
+          <div className="settings-row" role="alert">Couldn't check the download engine. Try again.</div>
+        )}
+        {dependencies?.map((dependency) => (
           <ToolRow key={dependency.kind} dependency={dependency} />
         ))}
         <div className="settings-row">

@@ -127,6 +127,7 @@ describe("Reading a link", () => {
     vi.resetAllMocks();
     api.cancelProbe.mockResolvedValue(undefined);
     useAppStore.setState({
+      dependencies: [{ kind: "yt_dlp", status: "available", source: "bundled" }],
       draftUrl: "",
       probe: undefined,
       isAnalyzing: false,

@@ -81,7 +81,9 @@ interface AppState {
   initialized: boolean;
   fatalError?: string;
   settings?: AppSettings;
-  dependencies: DependencyInfo[];
+  /** Undefined while checking, empty if the command itself failed. */
+  dependencies?: DependencyInfo[];
+  pendingAnalysis?: { url: string; noPlaylist: boolean };
   hardwareAcceleration?: HardwareAccelerationInfo;
   queue: DownloadJob[];
   history: DownloadJob[];
@@ -141,6 +143,7 @@ interface AppState {
   updateEngine: () => Promise<void>;
   rememberDownloadDirectory: (directory: string) => Promise<void>;
   ensureHardwareAcceleration: () => void;
+  checkDependencies: () => Promise<void>;
   refreshEngineStatus: () => Promise<void>;
 }
 
@@ -183,7 +186,25 @@ export async function attempt(failure: string, action: () => Promise<unknown>): 
   }
 }
 
-let hardwareRequest: Promise<void> | undefined;
+let initializing = false;
+let dependencyRevision = 0;
+let hardwareRequest: Promise<HardwareAccelerationInfo> | undefined;
+
+/** A probe of the previous FFmpeg must not replace the new path's capabilities. */
+async function checkHardware(force: boolean) {
+  const request = appApi.refreshHardwareAcceleration(force);
+  hardwareRequest = request;
+  try {
+    const hardwareAcceleration = await request;
+    if (hardwareRequest === request) useAppStore.setState({ hardwareAcceleration });
+  } finally {
+    if (hardwareRequest === request) hardwareRequest = undefined;
+  }
+}
+
+export function engineReady(dependencies?: DependencyInfo[]): boolean | undefined {
+  return dependencies?.some((tool) => tool.kind === "yt_dlp" && tool.status === "available");
+}
 
 /** A cancel still on its way, so it can't stop the analysis started after it. */
 let probeCancel: Promise<void> | undefined;
@@ -231,7 +252,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   draftUrl: "",
   wholePlaylist: false,
   initialized: false,
-  dependencies: [],
   queue: [],
   history: [],
   queuePaused: false,
@@ -247,6 +267,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       settingsOpen: true,
       newDownloadOpen: false,
+      pendingAnalysis: undefined,
       settingsSection: section ?? state.settingsSection,
     })),
   closeSettings: () => set({ settingsOpen: false }),
@@ -296,6 +317,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().isAnalyzing) void get().cancelAnalysis();
     set({
       newDownloadOpen: false,
+      pendingAnalysis: undefined,
       draftUrl: "",
       wholePlaylist: false,
       probe: undefined,
@@ -346,6 +368,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (draftUrl === previous) return;
     set({
       draftUrl,
+      pendingAnalysis: undefined,
       probe: undefined,
       analyzeError: undefined,
       isAnalyzing: false,
@@ -356,14 +379,42 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   setWholePlaylist: (wholePlaylist) => set({ wholePlaylist }),
   updateEngine: async () => {
-    set({ dependencies: await appApi.updateEngine() });
+    await appApi.updateEngine();
+    await get().checkDependencies();
+  },
+  checkDependencies: async () => {
+    // The daily update, Check again or a new path can overtake the startup scan.
+    const revision = ++dependencyRevision;
+    const dependencies = await appApi.refreshDependencies().catch(() => []);
+    if (revision !== dependencyRevision) return;
+    const { pendingAnalysis } = get();
+    set({ dependencies, pendingAnalysis: undefined });
+    if (pendingAnalysis && engineReady(dependencies)) {
+      void get().analyze(pendingAnalysis.url, pendingAnalysis.noPlaylist);
+    }
   },
   initialize: async () => {
+    if (initializing || (get().initialized && !get().fatalError)) return;
+    initializing = true;
+    const listeners: Array<() => void> = [];
     try {
+      // The scheduler is already running. Preserve events during the snapshot
+      // without letting the snapshot overwrite newer progress or completion.
+      const changes = new Map<string, DownloadJob>();
+      let loading = true;
+      listeners.push(await appApi.onJobChanged((job) => {
+        if (loading) changes.set(job.id, job);
+        else get().updateJob(job);
+      }));
+      listeners.push(await appApi.onDependenciesChanged(() => {
+        if (!loading) void get().checkDependencies();
+      }));
       const snapshot: AppSnapshot = await appApi.initialize();
-      set({ ...snapshot, initialized: true, fatalError: undefined });
-      await appApi.onJobChanged((job) => get().updateJob(job));
-      await appApi.onDependenciesChanged((dependencies) => set({ dependencies }));
+      loading = false;
+      set({ ...snapshot, initialized: true, fatalError: undefined, dependencies: undefined });
+      for (const job of changes.values()) get().updateJob(job);
+      changes.clear();
+      void get().checkDependencies();
       if (!appUpdateTimer) {
         await appApi.onAppUpdateProgress(({ downloaded, total }) =>
           set((state) => ({
@@ -380,10 +431,19 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       }
     } catch (error) {
+      for (const unlisten of listeners) unlisten();
       set({ initialized: true, fatalError: String(error) });
+    } finally {
+      initializing = false;
     }
   },
   analyze: async (url, noPlaylist = false) => {
+    const ready = engineReady(get().dependencies);
+    if (ready === undefined) {
+      set({ pendingAnalysis: { url, noPlaylist } });
+      return;
+    }
+    if (!ready) return;
     const revision = get().analysisRevision + 1;
     set({
       isAnalyzing: true,
@@ -405,6 +465,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   cancelAnalysis: async () => {
     set((state) => ({
+      pendingAnalysis: undefined,
       analysisRevision: state.analysisRevision + 1,
       isAnalyzing: false,
       analyzeError: undefined,
@@ -570,7 +631,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       previous?.ffmpegPath !== saved.ffmpegPath ||
       previous?.denoPath !== saved.denoPath
     ) {
-      set({ dependencies: await appApi.refreshDependencies() });
+      set({ dependencies: undefined });
+      void get().checkDependencies();
       if (previous?.ffmpegPath !== saved.ffmpegPath) {
         set({
           hardwareAcceleration: {
@@ -579,7 +641,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             message: "Checking the installed GPU and driver for NVENC or AMF…",
           },
         });
-        get().ensureHardwareAcceleration();
+        void checkHardware(false).catch(() => undefined);
       }
     }
   },
@@ -590,19 +652,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   ensureHardwareAcceleration: () => {
     if (get().hardwareAcceleration?.status !== "checking" || hardwareRequest)
       return;
-    hardwareRequest = appApi
-      .refreshHardwareAcceleration(false)
-      .then((hardwareAcceleration) => set({ hardwareAcceleration }))
-      .catch(() => undefined)
-      .finally(() => {
-        hardwareRequest = undefined;
-      });
+    void checkHardware(false).catch(() => undefined);
   },
   refreshEngineStatus: async () => {
-    const [dependencies, hardwareAcceleration] = await Promise.all([
-      appApi.refreshDependencies(),
-      appApi.refreshHardwareAcceleration(true),
-    ]);
-    set({ dependencies, hardwareAcceleration });
+    await Promise.all([get().checkDependencies(), checkHardware(true)]);
   },
 }));
