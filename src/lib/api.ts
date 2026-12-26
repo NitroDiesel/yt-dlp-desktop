@@ -17,6 +17,7 @@ export const appApi = {
   /** `title` is the analyzed title, shown until yt-dlp reports the file name. */
   enqueue: (request: DownloadRequest, startImmediately: boolean, title?: string) =>
     invoke<DownloadJob>("enqueue_download", { request, startImmediately, title }),
+  jobDiagnostics: (jobId: string) => invoke<string[]>("job_diagnostics", { jobId }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<DownloadJob>("retry_job", { jobId }),
   removeQueueJob: (jobId: string) =>

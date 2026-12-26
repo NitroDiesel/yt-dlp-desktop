@@ -129,6 +129,13 @@ pub async fn install_app_update(service: State<'_, Arc<AppService>>) -> AppResul
     service.inner().install_app_update().await
 }
 #[tauri::command]
+pub async fn job_diagnostics(
+    service: State<'_, Arc<AppService>>,
+    job_id: uuid::Uuid,
+) -> AppResult<Vec<String>> {
+    service.db.job_diagnostics(job_id).await
+}
+#[tauri::command]
 pub async fn remove_history_entry(
     service: State<'_, Arc<AppService>>,
     job_id: String,

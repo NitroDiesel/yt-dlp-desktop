@@ -169,8 +169,8 @@ impl AppService {
             .unwrap_or_else(HardwareAccelerationInfo::checking);
         Ok(AppSnapshot {
             settings,
-            queue: self.db.queue().await?,
-            history: self.db.history().await?,
+            queue: self.db.snapshot_queue().await?,
+            history: self.db.snapshot_history().await?,
             dependencies,
             hardware_acceleration,
             queue_paused: self.queue_paused.load(Ordering::SeqCst),

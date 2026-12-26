@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -7,6 +7,7 @@ import { JobDetails } from "./JobDetails";
 import { JobRow } from "./JobRow";
 
 const mocks = vi.hoisted(() => ({
+  jobDiagnostics: vi.fn(),
   revealJobOutput: vi.fn().mockResolvedValue(undefined),
   openJobOutput: vi.fn().mockResolvedValue(undefined),
 }));
@@ -116,6 +117,37 @@ describe("JobRow", () => {
 });
 
 describe("JobDetails", () => {
+  it("loads saved diagnostics only on expansion and retries failed reads", async () => {
+    mocks.jobDiagnostics.mockRejectedValueOnce(new Error("busy")).mockResolvedValueOnce(["saved line"]);
+    useAppStore.setState({ queue: [{ ...completedJob, diagnostics: null }], history: [] });
+    render(<JobDetails jobId="completed-job" />);
+    expect(mocks.jobDiagnostics).not.toHaveBeenCalled();
+    const summary = screen.getByText("Technical details");
+    await userEvent.click(summary);
+    expect(await screen.findByText(/Reopen to retry/)).toBeInTheDocument();
+    await userEvent.click(summary);
+    await userEvent.click(summary);
+    expect(await screen.findByText("saved line")).toBeInTheDocument();
+    expect(mocks.jobDiagnostics).toHaveBeenCalledWith("completed-job");
+  });
+
+  it("keeps a live log when the saved log arrives later", async () => {
+    let finish!: (lines: string[]) => void;
+    mocks.jobDiagnostics.mockReturnValueOnce(
+      new Promise<string[]>((resolve) => {
+        finish = resolve;
+      }),
+    );
+    useAppStore.setState({ queue: [{ ...completedJob, diagnostics: null }], history: [] });
+    render(<JobDetails jobId="completed-job" />);
+    await userEvent.click(screen.getByText("Technical details"));
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+    act(() => useAppStore.setState({ queue: [{ ...completedJob, diagnostics: ["live line"] }] }));
+    await act(async () => finish(["old line"]));
+    expect(screen.getByText("live line")).toBeInTheDocument();
+    expect(screen.queryByText("old line")).not.toBeInTheDocument();
+  });
+
   it("explains a failure and keeps the technical log one click away", async () => {
     const user = userEvent.setup();
     const retry = vi.fn().mockResolvedValue(undefined);

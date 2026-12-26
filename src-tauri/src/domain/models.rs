@@ -528,7 +528,7 @@ impl JobStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadJob {
+pub struct DownloadJob<D = Vec<String>> {
     pub id: String,
     pub request: DownloadRequest,
     pub title: Option<String>,
@@ -540,8 +540,12 @@ pub struct DownloadJob {
     pub output_path: Option<String>,
     pub error_category: Option<String>,
     pub error_message: Option<String>,
-    pub diagnostics: Vec<String>,
+    pub diagnostics: D,
 }
+
+/// Only the initial list can defer saved lines (null). An empty array means
+/// there is nothing to fetch. Writes and live events still require full jobs.
+pub type SnapshotJob = DownloadJob<Option<Vec<String>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -732,8 +736,8 @@ impl HardwareAccelerationInfo {
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub settings: AppSettings,
-    pub queue: Vec<DownloadJob>,
-    pub history: Vec<DownloadJob>,
+    pub queue: Vec<SnapshotJob>,
+    pub history: Vec<SnapshotJob>,
     pub dependencies: Vec<DependencyInfo>,
     pub hardware_acceleration: HardwareAccelerationInfo,
     pub queue_paused: bool,
