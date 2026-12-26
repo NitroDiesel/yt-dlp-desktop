@@ -35,6 +35,8 @@ Use `./scripts/prepare-sidecars.sh <rust-target>` on macOS/Linux and replace the
 
 The `Package smoke` workflow creates unsigned internal artifacts on demand and on `main`. The `Release` workflow is tag-only and protected by the `release` GitHub environment. After every platform package and the FFmpeg source-materials archive succeed, it publishes a stable release with generated notes, checksums, build-provenance attestations, and installers. Until Windows Authenticode and Apple signing/notarization credentials are configured, release notes must clearly warn that operating systems may show an unknown-publisher prompt.
 
+Package smoke on `main` saves Rust dependency caches by target. Release uses the same keys in read-only mode and still builds the application from the tag. A cache miss costs a rebuild. When changing the toolchain or cache settings, keep the two package jobs aligned. The artifact uploads store the already compressed packages without another compression pass.
+
 ## Signing credentials
 
 Configure these as GitHub environment secrets; never put them in repository variables, logs, or local `.env` files:
