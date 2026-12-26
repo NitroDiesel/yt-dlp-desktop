@@ -60,6 +60,7 @@ Settings are one JSON document; fields added after a release carry serde default
 
 ## Resource use
 
+- Startup thumbnail sync reads only the ID and optional image URL of each listed download, once even if it appears in both lists. It keeps cached images for listed IDs with unreadable requests and drops cached URLs before fetching missing images.
 - Tool version checks run concurrently once per launch and again only on "Check again" or when a custom tool path changes.
 - GPU detection runs real test encodes, so it is deferred until something needs it (opening New download or Settings, or a GPU conversion job) and cached per FFmpeg binary for the session.
 - The UI subscribes to narrow store slices and memoizes download rows, so a progress event re-renders only the affected row, the status bar, and an open details panel.

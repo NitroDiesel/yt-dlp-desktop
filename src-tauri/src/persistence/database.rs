@@ -184,6 +184,26 @@ impl Database {
         self.load_jobs("SELECT jobs.* FROM jobs JOIN history ON history.job_id=jobs.id ORDER BY history.finished_at DESC").await
     }
 
+    /// Keep one entry per listed job, including IDs whose saved request no
+    /// longer parses. Thumbnail maintenance never needs progress or diagnostics.
+    pub async fn listed_thumbnails(&self) -> AppResult<Vec<(String, Option<String>)>> {
+        Ok(sqlx::query_as(
+            "SELECT j.id,
+                    CASE WHEN json_valid(j.request_json) THEN
+                        CASE WHEN json_type(j.request_json, '$.thumbnail') = 'text'
+                             THEN json_extract(j.request_json, '$.thumbnail') END
+                    END AS thumbnail
+             FROM jobs j LEFT JOIN history h ON h.job_id = j.id
+             WHERE j.in_queue = 1 OR h.job_id IS NOT NULL
+             ORDER BY j.in_queue DESC,
+                      CASE WHEN j.in_queue = 1 THEN j.queue_position END,
+                      CASE WHEN j.in_queue = 1 THEN j.created_at END,
+                      h.finished_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     async fn load_jobs(&self, sql: &'static str) -> AppResult<Vec<DownloadJob>> {
         let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
         Ok(readable_jobs(&rows))
@@ -471,6 +491,61 @@ mod tests {
 
     fn ids(jobs: &[DownloadJob]) -> Vec<&str> {
         jobs.iter().map(|job| job.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn thumbnail_sync_keeps_listed_ids_once_without_loading_full_jobs() {
+        let (_directory, db) = open().await;
+        for id in [
+            "history", "both", "queued", "legacy", "broken", "number", "hidden",
+        ] {
+            let mut item = queued(id);
+            item.request.thumbnail = Some(format!("https://example.com/{id}.jpg"));
+            db.insert_job(&item, false).await.unwrap();
+            if matches!(id, "both" | "history") {
+                item.status = JobStatus::Completed;
+                db.update_job(&item).await.unwrap();
+            }
+        }
+        db.hide_job("history").await.unwrap();
+        sqlx::query("UPDATE jobs SET in_queue=0 WHERE id='hidden'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET diagnostics_json='broken' WHERE id='queued'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for (id, request) in [
+            ("legacy", "{}"),
+            ("broken", "{"),
+            ("number", r#"{"thumbnail":42}"#),
+        ] {
+            sqlx::query("UPDATE jobs SET request_json=? WHERE id=?")
+                .bind(request)
+                .bind(id)
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        }
+
+        assert_eq!(
+            db.listed_thumbnails().await.unwrap(),
+            vec![
+                ("both".into(), Some("https://example.com/both.jpg".into())),
+                (
+                    "queued".into(),
+                    Some("https://example.com/queued.jpg".into())
+                ),
+                ("legacy".into(), None),
+                ("broken".into(), None),
+                ("number".into(), None),
+                (
+                    "history".into(),
+                    Some("https://example.com/history.jpg".into())
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

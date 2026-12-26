@@ -219,18 +219,18 @@ impl AppService {
     /// missing, one at a time. Failures stay quiet; the list falls back to the
     /// site's image, then to the file icon.
     async fn sync_thumbnails(&self) {
-        let (Ok(queue), Ok(history)) = (self.db.queue().await, self.db.history().await) else {
+        let Ok(mut sources) = self.db.listed_thumbnails().await else {
             return;
         };
-        let jobs: Vec<DownloadJob> = queue.into_iter().chain(history).collect();
-        let keep = jobs.iter().map(|job| job.id.clone()).collect();
+        let keep = sources.iter().map(|(id, _)| id.clone()).collect();
         self.thumbnails.prune(&keep).await;
+        drop(keep);
+        // Release cached URLs before the first potentially slow network request.
+        sources.retain(|(id, url)| url.is_some() && !self.thumbnails.has(id));
         let proxy = self.settings.read().await.proxy.clone();
-        for job in &jobs {
-            if let Some(url) = job.request.thumbnail.as_deref()
-                && !self.thumbnails.has(&job.id)
-            {
-                let _ = self.thumbnails.fetch(&job.id, url, proxy.as_deref()).await;
+        for (id, url) in sources {
+            if let Some(url) = url {
+                let _ = self.thumbnails.fetch(&id, &url, proxy.as_deref()).await;
             }
         }
     }
