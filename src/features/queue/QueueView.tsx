@@ -7,7 +7,6 @@ import {
   filterLabels,
   isRunning,
   visibleDownloads,
-  visiblePicks,
   type DownloadFilter,
 } from "../../lib/jobs";
 import { modifierKey } from "../../lib/platform";
@@ -82,11 +81,8 @@ export function QueueView() {
     () => visibleDownloads(queue, history, filter),
     [queue, history, filter],
   );
-  const pickedIds = useMemo(
-    () => new Set(visiblePicks({ queue, history, filter, picked })),
-    [queue, history, filter, picked],
-  );
-  const pickedJobs = jobs.filter((job) => pickedIds.has(job.id));
+  const pickedIds = useMemo(() => new Set(picked), [picked]);
+  const pickedJobs = pickedIds.size ? jobs.filter((job) => pickedIds.has(job.id)) : [];
   const removable = pickedJobs.filter((job) => !isRunning(job.status)).length;
 
   async function confirmClearCompleted() {

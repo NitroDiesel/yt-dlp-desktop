@@ -10,7 +10,6 @@ import {
   jobTitle,
   removableFiles,
   visibleDownloads,
-  visiblePicks,
   type DownloadFilter,
 } from "../lib/jobs";
 import type {
@@ -307,13 +306,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ inspector: { kind: "job", id: jobId }, picked: [], pickAnchor: jobId });
       return;
     }
-    const { queue, history, filter, inspector, pickAnchor } = get();
-    const picked = visiblePicks(get());
+    const { queue, history, filter, inspector, pickAnchor, picked } = get();
     const order = visibleDownloads(queue, history, filter).map((job) => job.id);
     // Picking more rows starts from the row already open in Download details.
     const open = inspector?.kind === "job" && order.includes(inspector.id) ? inspector.id : undefined;
-    const current = new Set(picked.length > 0 ? picked : open ? [open] : []);
     if (mode === "toggle") {
+      const current = new Set(picked);
+      if (open && !order.some((id) => current.has(id))) current.add(open);
       if (current.has(jobId)) current.delete(jobId);
       else current.add(jobId);
       set({ inspector: null, picked: order.filter((id) => current.has(id)), pickAnchor: jobId });
