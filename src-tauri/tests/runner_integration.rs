@@ -12,8 +12,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
     domain::{AppSettings, DownloadOptions, DownloadRequest, MediaMode},
-    integration::yt_dlp::{
-        DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download,
+    integration::{
+        dependencies::DependencyManager,
+        yt_dlp::{DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download},
     },
 };
 fn fake_engine() -> PathBuf {
@@ -222,6 +223,35 @@ fn bundled_engine() -> Option<PathBuf> {
                     name.starts_with("yt-dlp-") && name.contains(std::env::consts::ARCH)
                 })
         })
+}
+
+/// Each start of the real engine takes over a second on Windows. The checks must
+/// not overlap either: the updated copy is only replaced after its own check.
+#[tokio::test]
+async fn an_engine_update_starts_the_engine_three_times_one_after_another() {
+    // A hard link has to stay on the same drive as the fake engine.
+    let root = tempfile::tempdir_in(fake_engine().parent().unwrap()).unwrap();
+    let name = format!("yt-dlp{}", std::env::consts::EXE_SUFFIX);
+    for folder in ["bundled", "engine"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+        std::fs::hard_link(fake_engine(), root.path().join(folder).join(&name)).unwrap();
+    }
+    DependencyManager::new(root.path().join("bundled"), root.path().join("engine"))
+        .update_yt_dlp(None)
+        .await
+        .unwrap();
+    let calls = std::fs::read_to_string(root.path().join("calls.txt")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "bundled --version start",
+            "bundled --version end",
+            "engine --version start",
+            "engine --version end",
+            "engine --update start",
+            "engine --update end",
+        ]
+    );
 }
 
 /// Serves the same small "video" for every request on this computer.

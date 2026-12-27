@@ -58,20 +58,14 @@ impl DependencyManager {
         );
         let _ = tokio::fs::remove_file(self.engine_dir.join(format!("{name}.old"))).await;
 
-        let (bundled_version, managed_version) = tokio::join!(
-            async {
-                match bundled.is_file() {
-                    true => version_of(&bundled).await,
-                    false => None,
-                }
-            },
-            async {
-                match managed.is_file() {
-                    true => version_of(&managed).await,
-                    false => None,
-                }
-            },
-        );
+        let bundled_version = match bundled.is_file() {
+            true => version_of(&bundled).await,
+            false => None,
+        };
+        let managed_version = match managed.is_file() {
+            true => version_of(&managed).await,
+            false => None,
+        };
         if let Some(bundled_version) = &bundled_version
             && managed_version
                 .as_deref()
