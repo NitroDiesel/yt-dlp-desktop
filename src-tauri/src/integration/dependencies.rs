@@ -392,6 +392,48 @@ mod tests {
         );
     }
 
+    /// On Windows both tools need FFmpeg's DLLs beside them. The build script puts
+    /// the bundled files next to the app, one folder above the test executable.
+    #[tokio::test]
+    async fn bundled_and_custom_ffmpeg_start_from_their_own_folder() {
+        let executable = std::env::current_exe().unwrap();
+        let bundled = executable.parent().unwrap().parent().unwrap();
+        let root = tempfile::tempdir_in(bundled).unwrap();
+        let custom = root.path().join("custom FFmpeg é");
+        std::fs::create_dir(&custom).unwrap();
+        for entry in std::fs::read_dir(bundled).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap();
+            if name == executable_name("ffmpeg")
+                || name == executable_name("ffprobe")
+                || path.extension().is_some_and(|value| value == "dll")
+            {
+                std::fs::hard_link(&path, custom.join(name)).unwrap();
+            }
+        }
+
+        let manager = DependencyManager::new(bundled.to_path_buf(), root.path().join("engine"));
+        let mut settings = AppSettings::default();
+        for (source, folder) in [("bundled", bundled), ("custom", custom.as_path())] {
+            if source == "custom" {
+                let path = folder.join(executable_name("ffmpeg"));
+                settings.ffmpeg_path = Some(path.to_string_lossy().into_owned());
+            }
+            let tools = manager.inspect_all(&settings).await;
+            for (kind, name) in [
+                (DependencyKind::Ffmpeg, "ffmpeg"),
+                (DependencyKind::Ffprobe, "ffprobe"),
+            ] {
+                let tool = tools.iter().find(|tool| tool.kind == kind).unwrap();
+                assert_eq!(tool.source, source, "{name}");
+                assert_eq!(tool.status, "available", "{name}: {:?}", tool.message);
+                assert!(tool.version.is_some(), "{name}: {:?}", tool.message);
+                let expected = folder.join(executable_name(name));
+                assert_eq!(tool.path.as_deref(), expected.to_str());
+            }
+        }
+    }
+
     #[test]
     fn engine_updates_are_due_until_one_was_attempted_recently() {
         let root = tempfile::tempdir().unwrap();

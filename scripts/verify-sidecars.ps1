@@ -21,6 +21,24 @@ $deno = Require-Sidecar "deno"
 $ffmpeg = Require-Sidecar "ffmpeg"
 $ffprobe = Require-Sidecar "ffprobe"
 
+# Compare the DLL lists before starting FFmpeg: Windows could otherwise load a
+# missing DLL from PATH here, and the installed app would still lack it.
+if ($Target -match "windows") {
+  $manifest = Get-Content -Raw -LiteralPath (Join-Path $repositoryRoot "packaging\components.json") | ConvertFrom-Json
+  $config = Get-Content -Raw -LiteralPath (Join-Path $repositoryRoot "src-tauri\tauri.windows.conf.json") | ConvertFrom-Json
+  $pinned = @($manifest.ffmpeg.targets.$Target.artifacts | ForEach-Object { $_.libraries } | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object)
+  if ($pinned.Count -eq 0) { throw "packaging/components.json lists no FFmpeg DLLs for $Target." }
+  $prepared = @(Get-ChildItem -LiteralPath $binaryDirectory -Filter *.dll | ForEach-Object { $_.Name } | Sort-Object)
+  if (($prepared -join ", ") -ne ($pinned -join ", ")) {
+    throw "Prepared FFmpeg DLLs are [$($prepared -join ', ')], but packaging/components.json lists [$($pinned -join ', ')]. Run scripts/prepare-sidecars.ps1."
+  }
+  $bundled = @($config.bundle.resources.PSObject.Properties | ForEach-Object { "$($_.Name) -> $($_.Value)" } | Sort-Object)
+  $required = @($pinned | ForEach-Object { "binaries/$_ -> $_" } | Sort-Object)
+  if (($bundled -join ", ") -ne ($required -join ", ")) {
+    throw "src-tauri/tauri.windows.conf.json must install exactly these DLLs beside the app: [$($required -join ', ')]. It has [$($bundled -join ', ')]."
+  }
+}
+
 & $ytDlp --version | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "yt-dlp version check failed." }
 & $deno --version | Out-Null

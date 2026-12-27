@@ -57,6 +57,20 @@ try {
       $extension = if ($Target -match "windows") { ".exe" } else { "" }
       Copy-Item -LiteralPath $sourcePath -Destination (Join-Path $targetDirectory "$($entry.Name)-$Target$extension") -Force
     }
+    # The Windows tools load FFmpeg's DLLs from their own folder. The manifest must
+    # name every DLL in the archive, so an FFmpeg update can't leave one out.
+    if ($artifact.PSObject.Properties["libraries"]) {
+      $libraryDirectory = Join-Path $extractPath (Split-Path -Parent $artifact.libraries[0])
+      $expected = @($artifact.libraries | ForEach-Object { Split-Path -Leaf $_ } | Sort-Object)
+      $found = @(Get-ChildItem -LiteralPath $libraryDirectory -Filter *.dll | ForEach-Object { $_.Name } | Sort-Object)
+      if (($expected -join ", ") -ne ($found -join ", ")) {
+        throw "FFmpeg archive '$($artifact.asset)' contains the DLLs [$($found -join ', ')], but packaging/components.json lists [$($expected -join ', ')]."
+      }
+      Get-ChildItem -LiteralPath $targetDirectory -Filter *.dll | Remove-Item -Force
+      foreach ($library in $found) {
+        Copy-Item -LiteralPath (Join-Path $libraryDirectory $library) -Destination (Join-Path $targetDirectory $library) -Force
+      }
+    }
   }
 } finally {
   if (Test-Path -LiteralPath $temporaryDirectory) { Remove-Item -LiteralPath $temporaryDirectory -Recurse -Force }

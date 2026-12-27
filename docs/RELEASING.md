@@ -8,6 +8,8 @@ Releases are numbered from 1.0.0 (v0.1.0 to v0.1.14 came before and stay as publ
 
 Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in `packaging/components.json`. Updating any component requires reviewing its release notes and license notices, independently calculating every asset hash, preserving a durable corresponding-source path, running the fake-process integration suite, and completing installation/download/cancellation smoke tests on each platform.
 
+On Windows, FFmpeg and FFprobe use the shared build: `ffmpeg.exe` and `ffprobe.exe` are small and load the same FFmpeg DLLs, which are installed beside them. The DLL names contain FFmpeg's library versions, so an FFmpeg update can rename them. List them in both `packaging/components.json` (`libraries`) and `src-tauri/tauri.windows.conf.json`; preparing and verifying the sidecars fail when either list differs from the archive. App updates install over the previous version without deleting files it no longer ships, so when a DLL is renamed or dropped, also delete the old name from the installation folder in an NSIS installer hook.
+
 ## Local verification
 
 ```powershell
