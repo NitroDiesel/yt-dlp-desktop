@@ -16,15 +16,17 @@ import { promisify } from "node:util";
 
 const POLL_MS = 20_000;
 const TIMEOUT_MS = 90 * 60_000;
+/** One stalled request must not outlast TIMEOUT_MS. */
+const GH_TIMEOUT_MS = 60_000;
 const MAX_RERUNS = 5;
-/** How long a new commit may take to get its first check. */
+/** How long a new commit's workflows may take to start. */
 const NO_CHECKS_MS = 2 * 60_000;
 /** Workflows start separately, so a commit counts as done only this long after its last job. */
 const SETTLE_MS = 30_000;
 
 const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 const COMMIT = `... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun {
-  name status conclusion completedAt steps(first: 1) { totalCount }
+  name status conclusion completedAt annotations(first: 10) { nodes { message } }
   checkSuite { status workflowRun { databaseId workflow { name } } }
 } } } } }`;
 
@@ -50,15 +52,16 @@ export function readCommits(targets, repository) {
  * A version tag names a commit whose other workflows are long done, so only its
  * Release run counts.
  */
-export function workflowOf(target) {
+function workflowOf(target) {
   return /^v\d+\.\d+\.\d+$/.test(target) ? "Release" : undefined;
 }
 
 /**
- * Sums up a commit's checks, or those of one workflow. `rerun` lists finished workflow runs whose only
- * problem is jobs that never got a runner: cancelled without a single step.
+ * Sums up a target's checks. `rerun` lists finished workflow runs whose only problem is jobs that
+ * never got a runner. GitHub says so in an annotation, which a job cancelled by a person lacks.
  */
-export function judge(commit, workflow, now = Date.now()) {
+export function judge(commit, target, now = Date.now()) {
+  const workflow = workflowOf(target);
   // Apps outside Actions, such as review bots, can stay pending forever.
   const checks = (commit.statusCheckRollup?.contexts.nodes ?? []).filter((check) => {
     const run = check.checkSuite?.workflowRun;
@@ -70,7 +73,8 @@ export function judge(commit, workflow, now = Date.now()) {
     runs.set(id, [...(runs.get(id) ?? []), check]);
   }
   const bad = (check) => check.status === "COMPLETED" && !PASSED.has(check.conclusion);
-  const neverStarted = (check) => check.conclusion === "CANCELLED" && check.steps.totalCount === 0;
+  const neverStarted = (check) =>
+    check.annotations.nodes.some(({ message }) => message.includes("was not acquired by Runner"));
   const rerun = [...runs]
     .filter(([, jobs]) => {
       const failed = jobs.filter(bad);
@@ -84,11 +88,15 @@ export function judge(commit, workflow, now = Date.now()) {
   const failed = checks.filter((check) => bad(check) && !neverStarted(check)).map((check) => check.name);
   const noRunner = checks.filter((check) => bad(check) && neverStarted(check)).map((check) => check.name);
   const pending = checks.filter((check) => check.status !== "COMPLETED").map((check) => check.name);
+  // A release needs both of these to have passed on main.
+  const missing = (target === "main" ? ["CI", "Package smoke"] : []).filter(
+    (name) => !checks.some((check) => check.checkSuite.workflowRun.workflow.name === name),
+  );
   // Between two dependent jobs every check is done but the workflow is not.
   const running =
     pending.length > 0 || checks.some((check) => check.checkSuite.status !== "COMPLETED");
   const last = Math.max(0, ...checks.map((check) => Date.parse(check.completedAt ?? "") || 0));
-  return { total: checks.length, failed, noRunner, pending, rerun, running, settled: now - last > SETTLE_MS };
+  return { total: checks.length, failed, noRunner, pending, missing, rerun, running, settled: now - last > SETTLE_MS };
 }
 
 export function describe(target, commit, result) {
@@ -96,6 +104,7 @@ export function describe(target, commit, result) {
     result.failed.length && `failed: ${result.failed.join("; ")}`,
     result.noRunner.length && `no runner: ${result.noRunner.join("; ")}`,
     result.pending.length && `waiting: ${result.pending.join("; ")}`,
+    result.missing.length && `not started: ${result.missing.join("; ")}`,
   ].filter(Boolean);
   const summary =
     result.total === 0 ? "no checks yet" : result.running ? "running" : `${result.total} checks passed`;
@@ -103,7 +112,8 @@ export function describe(target, commit, result) {
 }
 
 const exec = promisify(execFile);
-const gh = async (...args) => (await exec("gh", args, { maxBuffer: 32 * 1024 * 1024 })).stdout;
+const gh = async (...args) =>
+  (await exec("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: GH_TIMEOUT_MS })).stdout;
 
 async function load(targets) {
   const args = ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", `query=${buildQuery(targets)}`];
@@ -118,7 +128,7 @@ async function load(targets) {
   return readCommits(targets, JSON.parse(output).data.repository);
 }
 
-async function main(args) {
+export async function main(args) {
   const once = args.includes("--status");
   const targets = args.filter((arg) => arg !== "--status");
   if (targets.length === 0 || targets.some((target) => target.startsWith("-"))) {
@@ -143,12 +153,13 @@ async function main(args) {
       console.error(`Not found on GitHub: ${unknown.join(", ")}`);
       return 2;
     }
-    const results = commits.map((commit, index) => judge(commit, workflowOf(targets[index])));
+    const results = commits.map((commit, index) => judge(commit, targets[index]));
     const report = targets.map((target, index) => describe(target, commits[index], results[index])).join("\n");
     if (report !== shown) console.log(`${new Date().toLocaleTimeString()}\n${(shown = report)}`);
 
     const failed = results.some((result) => result.failed.length > 0);
-    const running = results.some((result) => result.running || result.total === 0);
+    const absent = results.some((result) => result.total === 0 || result.missing.length > 0);
+    const running = absent || results.some((result) => result.running);
     if (once) return failed || results.some((result) => result.noRunner.length > 0) ? 1 : running ? 3 : 0;
 
     const again = [...new Set(results.flatMap((result) => result.rerun))];
@@ -160,11 +171,16 @@ async function main(args) {
       }
       reruns.set(id, count);
       console.log(`Run ${id} got no runner, starting it again (${count} of ${MAX_RERUNS})`);
-      await gh("run", "rerun", String(id), "--failed");
+      try {
+        await gh("run", "rerun", String(id), "--failed");
+      } catch (error) {
+        // Someone else may have started it again already. The next poll shows.
+        console.log(`Could not start run ${id} again: ${error.stderr?.trim() || error.message}`);
+      }
     }
     if (again.length === 0 && !running && results.every((result) => result.settled)) return failed ? 1 : 0;
-    if (results.some((result) => result.total === 0) && Date.now() - started > NO_CHECKS_MS) {
-      console.error("No checks started. Is there a workflow for this commit?");
+    if (absent && Date.now() - started > NO_CHECKS_MS) {
+      console.error("Some checks never started. Is there a workflow for this commit?");
       return 1;
     }
     if (Date.now() - started > TIMEOUT_MS) {
