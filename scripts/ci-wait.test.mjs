@@ -7,12 +7,14 @@ vi.mock("node:timers/promises", () => ({ setTimeout: async (ms) => vi.setSystemT
 
 const NOW = Date.parse("2026-12-26T12:00:00Z");
 
-function check(name, conclusion, { run = 1, notes = [], suite = "COMPLETED", workflow = "CI", at = "2026-12-26T11:00:00Z" } = {}) {
+function check(name, conclusion, { run = 1, steps = 5, notes = [], job = true, suite = "COMPLETED", workflow = "CI", at = "2026-12-26T11:00:00Z" } = {}) {
   return {
     name,
     status: conclusion ? "COMPLETED" : "QUEUED",
     conclusion,
     completedAt: conclusion ? at : null,
+    detailsUrl: `https://github.com/o/r/${job ? "actions/runs/1/job" : "runs"}/2`,
+    steps: { totalCount: steps },
     annotations: { nodes: notes.map((message) => ({ message })) },
     checkSuite: { status: suite, workflowRun: run ? { databaseId: run, workflow: { name: workflow } } : null },
   };
@@ -42,23 +44,43 @@ describe("ci-wait", () => {
   });
 
   it("re-runs a finished run whose only problem is a job without a runner", () => {
-    const result = verdict(check("a", "SUCCESS"), check("mac", "CANCELLED", { notes: NO_RUNNER }));
+    const result = verdict(check("a", "SUCCESS"), check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER }));
     expect(result).toMatchObject({ failed: [], noRunner: ["mac"], rerun: [1] });
   });
 
   it("does not re-run real failures, jobs cancelled by a person or unfinished runs", () => {
-    const noRunner = check("mac", "CANCELLED", { notes: NO_RUNNER });
+    const noRunner = check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER });
     expect(verdict(noRunner, check("a", "FAILURE")).rerun).toEqual([]);
     expect(verdict(noRunner, check("a", "FAILURE")).failed).toEqual(["a"]);
     expect(verdict(noRunner, check("a", "CANCELLED")).rerun).toEqual([]);
-    expect(verdict(check("a", "CANCELLED"))).toMatchObject({ failed: ["a"], noRunner: [], rerun: [] });
-    expect(verdict(check("mac", "CANCELLED", { notes: NO_RUNNER, suite: "IN_PROGRESS" })).rerun).toEqual([]);
+    // Cancelled while queued: no steps either, and possibly an unrelated notice.
+    const stopped = check("a", "CANCELLED", { steps: 0, notes: ["Due to capacity constraints, jobs may queue longer."] });
+    expect(verdict(stopped)).toMatchObject({ failed: ["a"], noRunner: [], rerun: [] });
+    const quoted = check("a", "FAILURE", { notes: ["Test expected: was not acquired by Runner"] });
+    expect(verdict(quoted)).toMatchObject({ failed: ["a"], noRunner: [], rerun: [] });
+    // The annotation alone is not enough, whatever job carries it.
+    expect(verdict(check("a", "FAILURE", { steps: 0, notes: NO_RUNNER })).rerun).toEqual([]);
+    expect(verdict(check("a", "CANCELLED", { notes: NO_RUNNER })).rerun).toEqual([]);
+    expect(verdict(check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER, suite: "IN_PROGRESS" })).rerun).toEqual([]);
   });
 
   it("counts only the Release workflow for a version tag", () => {
     const commit = commitWith(check("native", "SUCCESS"));
     expect(judge(commit, "v1.2.2", NOW).total).toBe(0);
     expect(judge(commit, "main", NOW).total).toBe(1);
+  });
+
+  it("needs every CI and Package smoke job to succeed on main, and no others", () => {
+    const smoke = (conclusion, options) => check("package", conclusion, { run: 2, workflow: "Package smoke", ...options });
+    const onMain = (...nodes) => judge(commitWith(check("native", "SUCCESS"), ...nodes), "main", NOW);
+    const codeql = check("analyze", "SKIPPED", { run: 3, workflow: "CodeQL" });
+    expect(onMain(smoke("SUCCESS"), codeql)).toMatchObject({ failed: [], missing: [], running: false });
+    expect(onMain(smoke("SKIPPED")).failed).toEqual(["package"]);
+    expect(onMain(smoke("NEUTRAL")).failed).toEqual(["package"]);
+    // The audit action's own check can land under Package smoke without being one of its jobs.
+    expect(onMain(smoke("SUCCESS", { job: false })).missing).toEqual(["Package smoke"]);
+    expect(onMain({ ...smoke("SUCCESS"), detailsUrl: null }).missing).toEqual(["Package smoke"]);
+    expect(onMain(smoke("SUCCESS"), smoke("NEUTRAL", { job: false })).failed).toEqual([]);
   });
 
   it("keeps waiting between dependent jobs and right after the last one", () => {
@@ -98,15 +120,28 @@ describe("ci-wait", () => {
         vi.setSystemTime(Date.now() + timeout);
         done(new Error("stalled"));
       });
-      await expect(main(["dead"])).rejects.toThrow("stalled");
-      expect(Date.now() - NOW).toBeLessThan(92 * 60_000);
+      expect(await main(["dead"])).toBe(1);
+      expect(Date.now() - NOW).toBe(90 * 60_000);
+      await expect(main(["--status", "dead"])).rejects.toThrow("stalled");
+    });
+
+    it("keeps to 90 minutes when many restarts stall one after another", async () => {
+      const jobs = Array.from({ length: 20 }, (_, run) => check("mac", "CANCELLED", { run: run + 1, steps: 0, notes: NO_RUNNER }));
+      execFile.mockImplementation((_file, args, { timeout }, done) => {
+        if (args[0] !== "run") return done(null, answer(...jobs));
+        vi.setSystemTime(Date.now() + timeout);
+        done(new Error("stalled"));
+      });
+      expect(await main(["dead"])).toBe(1);
+      expect(Date.now() - NOW).toBe(90 * 60_000);
+      expect(console.error).toHaveBeenLastCalledWith("Timed out.");
     });
 
     it("carries on when someone else already re-ran the run", async () => {
       let polls = 0;
       execFile.mockImplementation((_file, args, _options, done) => {
         if (args[0] === "run") return done(new Error("already running"));
-        done(null, answer(polls++ ? check("mac", "SUCCESS") : check("mac", "CANCELLED", { notes: NO_RUNNER })));
+        done(null, answer(polls++ ? check("mac", "SUCCESS") : check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER })));
       });
       expect(await main(["dead"])).toBe(0);
       expect(execFile.mock.calls.filter(([, args]) => args[0] === "run")).toHaveLength(1);

@@ -16,7 +16,6 @@ import { promisify } from "node:util";
 
 const POLL_MS = 20_000;
 const TIMEOUT_MS = 90 * 60_000;
-/** One stalled request must not outlast TIMEOUT_MS. */
 const GH_TIMEOUT_MS = 60_000;
 const MAX_RERUNS = 5;
 /** How long a new commit's workflows may take to start. */
@@ -25,8 +24,10 @@ const NO_CHECKS_MS = 2 * 60_000;
 const SETTLE_MS = 30_000;
 
 const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+/** A release needs every job of these to have succeeded on main. */
+const REQUIRED = ["CI", "Package smoke"];
 const COMMIT = `... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun {
-  name status conclusion completedAt annotations(first: 10) { nodes { message } }
+  name status conclusion completedAt detailsUrl steps(first: 1) { totalCount } annotations(first: 10) { nodes { message } }
   checkSuite { status workflowRun { databaseId workflow { name } } }
 } } } } }`;
 
@@ -58,7 +59,7 @@ function workflowOf(target) {
 
 /**
  * Sums up a target's checks. `rerun` lists finished workflow runs whose only problem is jobs that
- * never got a runner. GitHub says so in an annotation, which a job cancelled by a person lacks.
+ * never got a runner. GitHub cancels those with an annotation that a job cancelled by a person lacks.
  */
 export function judge(commit, target, now = Date.now()) {
   const workflow = workflowOf(target);
@@ -72,9 +73,18 @@ export function judge(commit, target, now = Date.now()) {
     const id = check.checkSuite.workflowRun.databaseId;
     runs.set(id, [...(runs.get(id) ?? []), check]);
   }
-  const bad = (check) => check.status === "COMPLETED" && !PASSED.has(check.conclusion);
+  // GitHub files checks made by actions under any workflow. Only real jobs link to a job.
+  const required = (check, names = REQUIRED) =>
+    target === "main" &&
+    names.includes(check.checkSuite.workflowRun.workflow.name) &&
+    check.detailsUrl?.includes("/job/");
+  const bad = (check) =>
+    check.status === "COMPLETED" &&
+    (required(check) ? check.conclusion !== "SUCCESS" : !PASSED.has(check.conclusion));
   const neverStarted = (check) =>
-    check.annotations.nodes.some(({ message }) => message.includes("was not acquired by Runner"));
+    check.conclusion === "CANCELLED" &&
+    check.steps.totalCount === 0 &&
+    check.annotations.nodes.some(({ message }) => message.startsWith("The job was not acquired by Runner"));
   const rerun = [...runs]
     .filter(([, jobs]) => {
       const failed = jobs.filter(bad);
@@ -88,10 +98,8 @@ export function judge(commit, target, now = Date.now()) {
   const failed = checks.filter((check) => bad(check) && !neverStarted(check)).map((check) => check.name);
   const noRunner = checks.filter((check) => bad(check) && neverStarted(check)).map((check) => check.name);
   const pending = checks.filter((check) => check.status !== "COMPLETED").map((check) => check.name);
-  // A release needs both of these to have passed on main.
-  const missing = (target === "main" ? ["CI", "Package smoke"] : []).filter(
-    (name) => !checks.some((check) => check.checkSuite.workflowRun.workflow.name === name),
-  );
+  const missing =
+    target === "main" ? REQUIRED.filter((name) => !checks.some((check) => required(check, [name]))) : [];
   // Between two dependent jobs every check is done but the workflow is not.
   const running =
     pending.length > 0 || checks.some((check) => check.checkSuite.status !== "COMPLETED");
@@ -112,14 +120,17 @@ export function describe(target, commit, result) {
 }
 
 const exec = promisify(execFile);
-const gh = async (...args) =>
-  (await exec("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: GH_TIMEOUT_MS })).stdout;
+/** Runs gh, stopping it at the deadline or after GH_TIMEOUT_MS. A timeout of 0 would mean none. */
+async function gh(deadline, ...args) {
+  const timeout = Math.max(1, Math.min(GH_TIMEOUT_MS, deadline - Date.now()));
+  return (await exec("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout })).stdout;
+}
 
-async function load(targets) {
+async function load(targets, deadline) {
   const args = ["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f", `query=${buildQuery(targets)}`];
   let output;
   try {
-    output = await gh(...args);
+    output = await gh(deadline, ...args);
   } catch (error) {
     // gh exits with an error for an unknown pull request but still prints the rest.
     if (!error.stdout?.includes('"repository"')) throw error;
@@ -136,16 +147,18 @@ export async function main(args) {
     return 2;
   }
   const started = Date.now();
+  const deadline = started + TIMEOUT_MS;
+  const pause = () => sleep(Math.max(0, Math.min(POLL_MS, deadline - Date.now())));
   const reruns = new Map();
   let shown = "";
-  for (;;) {
+  while (Date.now() < deadline) {
     let commits;
     try {
-      commits = await load(targets);
+      commits = await load(targets, deadline);
     } catch (error) {
-      if (once || Date.now() - started > TIMEOUT_MS) throw error;
+      if (once) throw error;
       console.log(`GitHub did not answer, trying again: ${String(error.message).split("\n")[0]}`);
-      await sleep(POLL_MS);
+      await pause();
       continue;
     }
     const unknown = targets.filter((_, index) => !commits[index]);
@@ -164,6 +177,7 @@ export async function main(args) {
 
     const again = [...new Set(results.flatMap((result) => result.rerun))];
     for (const id of again) {
+      if (Date.now() >= deadline) break;
       const count = (reruns.get(id) ?? 0) + 1;
       if (count > MAX_RERUNS) {
         console.error(`Run ${id} got no runner ${MAX_RERUNS} times in a row.`);
@@ -172,7 +186,7 @@ export async function main(args) {
       reruns.set(id, count);
       console.log(`Run ${id} got no runner, starting it again (${count} of ${MAX_RERUNS})`);
       try {
-        await gh("run", "rerun", String(id), "--failed");
+        await gh(deadline, "run", "rerun", String(id), "--failed");
       } catch (error) {
         // Someone else may have started it again already. The next poll shows.
         console.log(`Could not start run ${id} again: ${error.stderr?.trim() || error.message}`);
@@ -183,12 +197,10 @@ export async function main(args) {
       console.error("Some checks never started. Is there a workflow for this commit?");
       return 1;
     }
-    if (Date.now() - started > TIMEOUT_MS) {
-      console.error("Timed out.");
-      return 1;
-    }
-    await sleep(POLL_MS);
+    await pause();
   }
+  console.error("Timed out.");
+  return 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
