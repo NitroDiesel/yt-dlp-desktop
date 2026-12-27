@@ -65,7 +65,7 @@ pub async fn remove_queue_job(
 }
 #[tauri::command]
 pub async fn clear_completed_jobs(service: State<'_, Arc<AppService>>) -> AppResult<()> {
-    service.db.clear_completed().await
+    service.clear_completed().await
 }
 #[tauri::command]
 pub async fn reorder_job(

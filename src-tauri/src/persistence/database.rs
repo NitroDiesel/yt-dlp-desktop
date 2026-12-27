@@ -1,4 +1,4 @@
-use std::{path::Path, str::FromStr};
+use std::{collections::HashSet, path::Path, str::FromStr};
 
 use chrono::Utc;
 use sqlx::{
@@ -127,6 +127,23 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    /// Other downloads with exactly the same request, newest first. The thumbnail
+    /// is ignored: it can differ between two analyses of the same link.
+    pub async fn same_request(&self, job: &DownloadJob) -> AppResult<Vec<String>> {
+        Ok(sqlx::query_scalar("SELECT id FROM jobs WHERE id<>? AND json_valid(request_json) AND json_remove(request_json,'$.thumbnail')=json_remove(?,'$.thumbnail') ORDER BY created_at DESC")
+            .bind(&job.id)
+            .bind(serde_json::to_string(&job.request)?)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn job_ids(&self) -> AppResult<HashSet<String>> {
+        let ids = sqlx::query_scalar("SELECT id FROM jobs")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(ids.into_iter().collect())
     }
 
     /// The next queued downloads in queue order, at most `limit`.
@@ -404,6 +421,31 @@ mod tests {
         db.recover_interrupted().await.unwrap();
         let restored = db.job("job-1").await.unwrap();
         assert_eq!(restored.status, JobStatus::Interrupted);
+    }
+
+    #[tokio::test]
+    async fn finds_only_jobs_with_the_same_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&directory.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let mut current = job(JobStatus::Queued);
+        for (id, day, thumbnail, quality) in [
+            ("older", 1, Some("https://example.com/a.jpg"), "best"),
+            ("newer", 2, None, "best"),
+            ("other-options", 3, None, "720"),
+        ] {
+            let mut earlier = job(JobStatus::Failed);
+            earlier.id = id.into();
+            earlier.created_at = format!("2026-01-0{day}T00:00:00+00:00");
+            earlier.request.thumbnail = thumbnail.map(Into::into);
+            earlier.request.options.quality = quality.into();
+            db.insert_job(&earlier, false).await.unwrap();
+        }
+        current.request.thumbnail = Some("https://example.com/b.jpg".into());
+        db.insert_job(&current, false).await.unwrap();
+        assert_eq!(db.same_request(&current).await.unwrap(), ["newer", "older"]);
+        assert_eq!(db.job_ids().await.unwrap().len(), 4);
     }
 
     #[tokio::test]

@@ -31,8 +31,8 @@ use crate::{
         ffmpeg::run_hardware_conversion,
         thumbnails::ThumbnailStore,
         yt_dlp::{
-            RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg, network_args, probe,
-            run_download,
+            FinishedStore, RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg,
+            network_args, probe, run_download,
         },
     },
     persistence::Database,
@@ -64,6 +64,7 @@ pub struct AppService {
     engine_update: Mutex<()>,
     updates: AppUpdates,
     thumbnails: ThumbnailStore,
+    finished_items: FinishedStore,
 }
 
 struct HardwareCache {
@@ -153,6 +154,7 @@ impl AppService {
             engine_update: Mutex::new(()),
             updates: AppUpdates::default(),
             thumbnails: ThumbnailStore::new(data_dir.join("thumbnails")),
+            finished_items: FinishedStore::new(data_dir.join("finished-items")),
         }))
     }
 
@@ -211,7 +213,10 @@ impl AppService {
         let service = self.clone();
         tauri::async_runtime::spawn(async move { service.update_engine_if_due().await });
         let service = self.clone();
-        tauri::async_runtime::spawn(async move { service.sync_thumbnails().await });
+        tauri::async_runtime::spawn(async move {
+            service.prune_finished_items().await;
+            service.sync_thumbnails().await;
+        });
         self.clone().schedule().await
     }
 
@@ -232,6 +237,15 @@ impl AppService {
             {
                 let _ = self.thumbnails.fetch(&job.id, url, proxy.as_deref()).await;
             }
+        }
+    }
+
+    /// Drops the finished-item records of playlists that left every list.
+    async fn prune_finished_items(&self) {
+        if !self.finished_items.is_empty()
+            && let Ok(keep) = self.db.job_ids().await
+        {
+            self.finished_items.prune(&keep);
         }
     }
 
@@ -429,6 +443,12 @@ impl AppService {
             diagnostics: vec![],
         };
         self.db.insert_job(&job, start_immediately).await?;
+        if job.request.is_playlist
+            && !self.finished_items.is_empty()
+            && let Ok(earlier) = self.db.same_request(&job).await
+        {
+            self.finished_items.carry_over(&earlier, &job.id);
+        }
         if let Some(url) = job.request.thumbnail.clone() {
             let service = self.clone();
             let job_id = job.id.clone();
@@ -500,11 +520,14 @@ impl AppService {
         let executable = self.dependencies.resolve_yt_dlp(&settings);
         let mut result = match executable {
             Some(executable) => match build_download_args(&job.request, &settings) {
-                Ok(args) => {
+                Ok(mut plan) => {
+                    plan.finished = tokio::task::block_in_place(|| {
+                        self.finished_items.begin(&job.id, &job.request, &settings)
+                    });
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let runner_cancel = cancel.clone();
                     let runner = tokio::spawn(async move {
-                        run_download(&executable, args, runner_cancel, tx).await
+                        run_download(&executable, plan, runner_cancel, tx).await
                     });
                     self.relay_events(&mut job, &mut rx, |job, event| match event {
                         RunnerEvent::Progress(progress) => {
@@ -748,6 +771,13 @@ impl AppService {
         Ok(())
     }
 
+    /// Takes every completed download off the lists.
+    pub async fn clear_completed(&self) -> AppResult<()> {
+        self.db.clear_completed().await?;
+        self.prune_finished_items().await;
+        Ok(())
+    }
+
     /// Takes a download off the history list.
     pub async fn remove_history(&self, id: &str) -> AppResult<()> {
         let job = self.db.job(id).await.ok();
@@ -761,6 +791,7 @@ impl AppService {
     /// A stopped download that has left every list no longer needs the partial
     /// files kept for a retry, so they are deleted in the background.
     async fn discard_leftovers(&self, job: DownloadJob) {
+        self.prune_finished_items().await;
         let stopped = matches!(
             job.status,
             JobStatus::Failed | JobStatus::Cancelled | JobStatus::Interrupted
