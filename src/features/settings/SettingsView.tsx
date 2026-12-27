@@ -442,16 +442,15 @@ export function SettingsView() {
   }
 
   async function updateNow() {
-    const versionOf = () =>
-      useAppStore
-        .getState()
-        .dependencies?.find((dependency) => dependency.kind === "yt_dlp")
+    // The update changes only the app's own copy, so a custom tool's version says nothing.
+    const versionOf = (tools?: DependencyInfo[]) =>
+      tools
+        ?.find((tool) => tool.kind === "yt_dlp" && tool.source !== "custom")
         ?.version?.match(/\d[\w.-]*/)?.[0];
-    const before = versionOf();
+    const before = versionOf(useAppStore.getState().dependencies);
     setEngineUpdate({ state: "updating" });
     try {
-      await updateEngine();
-      const after = versionOf();
+      const after = versionOf(await updateEngine());
       if (!after) {
         setEngineUpdate({ state: "error", message: "Could not verify the updated version. Check again." });
         return;

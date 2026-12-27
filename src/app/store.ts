@@ -139,10 +139,11 @@ interface AppState {
   reorder: (jobId: string, direction: "up" | "down") => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   saveSettings: (settings: AppSettings) => Promise<void>;
-  updateEngine: () => Promise<void>;
+  /** Returns the check made after the update, even if a newer one overtook it. */
+  updateEngine: () => Promise<DependencyInfo[]>;
   rememberDownloadDirectory: (directory: string) => Promise<void>;
   ensureHardwareAcceleration: () => void;
-  checkDependencies: () => Promise<void>;
+  checkDependencies: () => Promise<DependencyInfo[]>;
   refreshEngineStatus: () => Promise<void>;
 }
 
@@ -376,13 +377,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   setWholePlaylist: (wholePlaylist) => set({ wholePlaylist }),
   updateEngine: async () => {
     await appApi.updateEngine();
-    await get().checkDependencies();
+    return get().checkDependencies();
   },
   checkDependencies: async () => {
     // The daily update, Check again or a new path can overtake the startup scan.
     const revision = ++dependencyRevision;
     const dependencies = await appApi.refreshDependencies().catch(() => []);
     if (revision === dependencyRevision) set({ dependencies });
+    return dependencies;
   },
   initialize: async () => {
     if (initializing || (get().initialized && !get().fatalError)) return;

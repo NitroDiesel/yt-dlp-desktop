@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -175,10 +175,8 @@ describe("SettingsView", () => {
     ["no reported version", dependencies, "yt-dlp 2026.08.19 is ready."],
   ])("updates yt-dlp on request and reports the result after %s", async (_, before, message) => {
     const user = userEvent.setup();
-    const updateEngine = vi.fn(async () => {
-      const [ytDlp, ...others] = known("2026.08.19");
-      useAppStore.setState({ dependencies: [{ ...ytDlp, source: "managed" }, ...others] });
-    });
+    // The list on screen can still be old when a newer check has overtaken this one.
+    const updateEngine = vi.fn().mockResolvedValue(known("2026.08.19"));
     useAppStore.setState({ dependencies: before, updateEngine });
     render(<SettingsView />);
     await openSection(user, "Download engine");
@@ -187,7 +185,26 @@ describe("SettingsView", () => {
 
     expect(updateEngine).toHaveBeenCalledOnce();
     expect(screen.getByText(message)).toBeVisible();
+    act(() => useAppStore.setState({
+      dependencies: [{ ...known("2026.08.19")[0], source: "managed" }],
+    }));
     expect(screen.getByText("Updated")).toBeVisible();
+  });
+
+  it.each([
+    ["has no version", dependencies],
+    ["failed", []],
+    ["found a newly chosen custom tool", [{ ...known("2026.09.01")[0], source: "custom" as const }]],
+  ])("doesn't claim a yt-dlp update when the check after it %s", async (_, after) => {
+    const user = userEvent.setup();
+    useAppStore.setState({
+      dependencies: known("2026.07.04"),
+      updateEngine: vi.fn().mockResolvedValue(after),
+    });
+    render(<SettingsView />);
+    await openSection(user, "Download engine");
+    await user.click(screen.getByRole("button", { name: "Update now" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not verify the updated version");
   });
 
   it("explains a failed yt-dlp update and keeps the automatic setting editable", async () => {

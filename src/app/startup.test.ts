@@ -101,6 +101,19 @@ describe("Startup", () => {
     },
   );
 
+  it("returns the check after an update even when Check again overtakes it", async () => {
+    const updated = [{ ...ready[0], version: "2026.08.19" }];
+    const tools = deferred<DependencyInfo[]>();
+    api.refreshHardwareAcceleration.mockResolvedValue({ status: "available" });
+    api.refreshDependencies.mockReturnValueOnce(tools.promise).mockResolvedValueOnce(ready);
+    const updating = state().updateEngine();
+    await vi.waitFor(() => expect(api.refreshDependencies).toHaveBeenCalledOnce());
+    await state().refreshEngineStatus();
+    tools.resolve(updated);
+    expect(await updating).toEqual(updated);
+    expect(state().dependencies).toEqual(ready);
+  });
+
   it("ignores a late GPU result after the FFmpeg path changes", async () => {
     const old = deferred<unknown>();
     const saved = { ...settings, ffmpegPath: "new-ffmpeg" };
