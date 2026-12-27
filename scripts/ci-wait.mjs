@@ -83,8 +83,8 @@ export function judge(commit, target, now = Date.now()) {
     (required(check) ? check.conclusion !== "SUCCESS" : !PASSED.has(check.conclusion));
   const neverStarted = (check) =>
     check.conclusion === "CANCELLED" &&
-    check.steps.totalCount === 0 &&
-    check.annotations.nodes.some(({ message }) => message.startsWith("The job was not acquired by Runner"));
+    check.steps?.totalCount === 0 &&
+    check.annotations?.nodes?.some((note) => note?.message?.startsWith("The job was not acquired by Runner"));
   const rerun = [...runs]
     .filter(([, jobs]) => {
       const failed = jobs.filter(bad);

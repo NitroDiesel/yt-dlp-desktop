@@ -48,6 +48,14 @@ describe("ci-wait", () => {
     expect(result).toMatchObject({ failed: [], noRunner: ["mac"], rerun: [1] });
   });
 
+  it("reports cancellation without retrying when step or annotation data is missing", () => {
+    const cancelled = check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER });
+    const failure = { failed: ["mac"], noRunner: [], rerun: [] };
+    expect(verdict({ ...cancelled, steps: null })).toMatchObject(failure);
+    expect(verdict({ ...cancelled, annotations: null })).toMatchObject(failure);
+    expect(verdict({ ...cancelled, annotations: { nodes: [null] } })).toMatchObject(failure);
+  });
+
   it("does not re-run real failures, jobs cancelled by a person or unfinished runs", () => {
     const noRunner = check("mac", "CANCELLED", { steps: 0, notes: NO_RUNNER });
     expect(verdict(noRunner, check("a", "FAILURE")).rerun).toEqual([]);
