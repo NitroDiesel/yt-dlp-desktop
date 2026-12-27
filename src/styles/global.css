@@ -1179,6 +1179,18 @@ input[type="range"] {
 .job-row {
   position: relative;
   border-bottom: 1px solid var(--border);
+  /* Progress on a built row out of view costs no layout. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 60px;
+}
+
+/* For screen readers only: outside the Tab order and never on screen. */
+.job-list__show-all {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
 
 .job-row:hover {

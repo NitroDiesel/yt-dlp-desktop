@@ -196,6 +196,28 @@ describe("Scrolling a long downloads list", () => {
     expect(list).toHaveTextContent("Video done");
   });
 
+  it("offers a screen reader the rows that are not built, outside the Tab order", () => {
+    const { list, row } = renderList();
+    const showAll = screen.getByRole("button", { name: "Show all 501 downloads" });
+    expect(showAll).toHaveAttribute("tabindex", "-1");
+    fireEvent.click(showAll);
+    expect(list.querySelectorAll(".job-row")).toHaveLength(501);
+    expect(list.children).toHaveLength(501);
+    expect(row(0)!.querySelector("button")).toHaveFocus();
+    expect(showAll).not.toBeInTheDocument();
+  });
+
+  it("keeps the rows being read when many downloads above them are removed", () => {
+    const { row, scroll } = renderList();
+    scroll(250 * 61);
+    const reading = row(252)!;
+    expect(reading).toHaveTextContent("Video 252");
+    act(() => useAppStore.setState(({ queue }) => ({ queue: queue.slice(100) })));
+    expect(row(152)).toBe(reading);
+    // The place it left is still filled, for browsers that don't adjust the scroll.
+    expect(row(252)).toHaveTextContent("Video 352");
+  });
+
   it("preserves measured heights in gaps and fills a resized viewport", () => {
     const { list, table, row, scroll } = renderList();
     function resize(target: HTMLElement, blockSize: number) {

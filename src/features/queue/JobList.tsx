@@ -103,7 +103,8 @@ export function JobList({
   const cancel = useAppStore((state) => state.cancel);
   const retry = useAppStore((state) => state.retry);
   const requestRemove = useAppStore((state) => state.requestRemove);
-  const windowed = jobs.length > 60 && typeof ResizeObserver !== "undefined";
+  const [showAll, setShowAll] = useState(false);
+  const windowed = !showAll && jobs.length > 60 && typeof ResizeObserver !== "undefined";
   const { list, top, height } = useViewport(windowed);
   const { measure, offset } = useRowSizes(jobs, windowed);
   const [focusedId, setFocusedId] = useState<string>();
@@ -112,6 +113,20 @@ export function JobList({
     [jobs, focusedId],
   );
   const count = jobs.length;
+
+  // Removing many downloads above the view moves the rows being read far from the
+  // current scroll position. Keep them, so the browser can scroll along with them.
+  const [shown, setShown] = useState(jobs);
+  const [readingId, setReadingId] = useState<string>();
+  // Only a changed length: a progress event replaces the list too, several times a second.
+  if (shown.length !== count) {
+    setShown(jobs);
+    setReadingId(shown[rowAt(top, shown.length, offset)]?.id);
+  }
+  const reading = useMemo(
+    () => readingId ? jobs.findIndex((job) => job.id === readingId) : -1,
+    [jobs, readingId],
+  );
   const y = Math.min(top, Math.max(0, offset(count) - height));
   const start = !windowed ? 0 : Math.max(0, rowAt(y, count, offset) - overscan);
   const end = windowed
@@ -126,34 +141,59 @@ export function JobList({
     mounted.add(focused);
     if (focused < count - 1) mounted.add(focused + 1);
   }
+  if (windowed && reading >= 0) {
+    const last = Math.min(count - 1, reading + Math.ceil((height + step) / estimatedHeight));
+    for (let i = reading; i <= last; i++) mounted.add(i);
+  }
   for (let i = start; i <= end; i++) mounted.add(i);
   const rows = [...mounted].sort((a, b) => a - b);
+
+  function buildAll() {
+    flushSync(() => setShowAll(true));
+    list.current?.querySelector("button")?.focus();
+  }
+
   return (
-    <ul ref={list} className="job-list" aria-label={label}>
-      {rows.map((index, position) => {
-        const job = jobs[index];
-        const gap = position ? offset(index) - offset(rows[position - 1] + 1) : 0;
-        return (
-          <Fragment key={job.id}>
-            {gap > 0 && (
-              <li aria-hidden="true" role="presentation" style={{ height: gap }} />
-            )}
-            <JobRow
-              ref={windowed ? measure : undefined}
-              job={job}
-              position={index + 1}
-              total={count}
-              selected={picking ? pickedIds.has(job.id) : job.id === selectedId}
-              picking={picking}
-              onFocus={setFocusedId}
-              onSelect={selectJob}
-              onCancel={cancel}
-              onRetry={retry}
-              onRemove={requestRemove}
-            />
-          </Fragment>
-        );
-      })}
-    </ul>
+    <>
+      {/* A screen reader can search and jump only between built rows. Browsing
+          reaches the others as the list scrolls; this builds them all at once. */}
+      {windowed && (
+        <button type="button" className="job-list__show-all" tabIndex={-1} onClick={buildAll}>
+          Show all {count} downloads
+        </button>
+      )}
+      {/* WebKit drops the list role from an unstyled list, so it is stated here. */}
+      <ul
+        ref={list}
+        role="list"
+        className="job-list"
+        aria-label={label}
+      >
+        {rows.map((index, position) => {
+          const job = jobs[index];
+          const gap = position ? offset(index) - offset(rows[position - 1] + 1) : 0;
+          return (
+            <Fragment key={job.id}>
+              {gap > 0 && (
+                <li aria-hidden="true" role="presentation" style={{ height: gap }} />
+              )}
+              <JobRow
+                ref={windowed ? measure : undefined}
+                job={job}
+                position={index + 1}
+                total={count}
+                selected={picking ? pickedIds.has(job.id) : job.id === selectedId}
+                picking={picking}
+                onFocus={setFocusedId}
+                onSelect={selectJob}
+                onCancel={cancel}
+                onRetry={retry}
+                onRemove={requestRemove}
+              />
+            </Fragment>
+          );
+        })}
+      </ul>
+    </>
   );
 }
