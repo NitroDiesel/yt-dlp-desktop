@@ -92,16 +92,21 @@ impl Database {
     }
 
     /// Startup housekeeping: deletes downloads that are in neither list (older
-    /// versions only hid them) and renumbers the queue so every entry has its own
-    /// position.
+    /// versions only hid them) and renumbers the queue when entries share a
+    /// position or hold an unusable one. Gaps and negative positions are fine.
     pub async fn tidy(&self) -> AppResult<()> {
         let mut transaction = self.pool.begin().await?;
         sqlx::query(DELETE_UNLISTED)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query("UPDATE jobs SET queue_position=(SELECT ordered.position FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY queue_position, created_at) - 1 AS position FROM jobs WHERE in_queue=1) AS ordered WHERE ordered.id=jobs.id) WHERE in_queue=1")
-            .execute(&mut *transaction)
-            .await?;
+        if sqlx::query_scalar::<_, bool>(QUEUE_NEEDS_RENUMBERING)
+            .fetch_one(&mut *transaction)
+            .await?
+        {
+            sqlx::query(RENUMBER_QUEUE)
+                .execute(&mut *transaction)
+                .await?;
+        }
         transaction.commit().await?;
         Ok(())
     }
@@ -286,6 +291,14 @@ impl Database {
 /// Downloads in neither the queue list nor history. Running downloads are always
 /// listed, so deleting these never touches active work.
 const DELETE_UNLISTED: &str = "DELETE FROM jobs WHERE in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
+
+/// True when listed downloads share a position, or one is not an integer or is
+/// so large that adding before or after it could overflow.
+const QUEUE_NEEDS_RENUMBERING: &str = "SELECT COUNT(*) <> COUNT(DISTINCT CASE WHEN typeof(queue_position)='integer' AND queue_position BETWEEN -1000000000000000 AND 1000000000000000 THEN queue_position END) FROM jobs WHERE in_queue=1";
+
+/// Works out every new position before writing any, so the result doesn't depend
+/// on how SQLite walks the table.
+const RENUMBER_QUEUE: &str = "UPDATE jobs SET queue_position=ordered.position FROM (SELECT rowid AS job_row, queue_position AS old_position, ROW_NUMBER() OVER (ORDER BY queue_position, created_at) - 1 AS position FROM jobs WHERE in_queue=1) AS ordered WHERE jobs.rowid=ordered.job_row AND ordered.old_position<>ordered.position";
 
 const INSERT_FIRST: &str = concat!(
     "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
@@ -524,6 +537,124 @@ mod tests {
         assert_eq!(positions, [0, 1]);
         db.reorder("y", "up").await.unwrap();
         assert_eq!(ids(&db.queue().await.unwrap()), ["y", "x"]);
+    }
+
+    /// Queues one download per position, given as SQL literals. The first is the
+    /// newest, so ties sort against insertion order.
+    async fn open_with_positions(positions: &[&str]) -> (tempfile::TempDir, Database) {
+        let (directory, db) = open().await;
+        for index in 0..positions.len() {
+            let mut entry = queued(&format!("job-{index}"));
+            entry.created_at = format!("2026-01-01T00:00:{:02}Z", 59 - index);
+            db.insert_job(&entry, false).await.unwrap();
+        }
+        for (index, position) in positions.iter().enumerate() {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "UPDATE jobs SET queue_position={position} WHERE id='job-{index}'"
+            )))
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        (directory, db)
+    }
+
+    async fn listed_positions(db: &Database) -> Vec<(String, i64)> {
+        sqlx::query_as(
+            "SELECT id, queue_position FROM jobs WHERE in_queue=1 ORDER BY queue_position",
+        )
+        .fetch_all(&db.pool)
+        .await
+        .unwrap()
+    }
+
+    fn numbered(ids: &[&str]) -> Vec<(String, i64)> {
+        ids.iter().map(|id| id.to_string()).zip(0..).collect()
+    }
+
+    #[tokio::test]
+    async fn tidy_leaves_unique_positions_alone() {
+        let (_directory, db) = open_with_positions(&["-7", "0", "3", "12"]).await;
+        // A finished download kept only in history may share a listed position.
+        let mut done = queued("done");
+        done.status = JobStatus::Completed;
+        done.finished_at = Some(Utc::now().to_rfc3339());
+        db.insert_job(&done, false).await.unwrap();
+        db.update_job(&done).await.unwrap();
+        db.hide_job("done").await.unwrap();
+        sqlx::query("UPDATE jobs SET queue_position=3 WHERE id='done'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.insert_job(&queued("first"), true).await.unwrap();
+        let before = listed_positions(&db).await;
+        assert_eq!(before[0], ("first".into(), -8));
+        sqlx::query("CREATE TRIGGER no_rewrite BEFORE UPDATE OF queue_position ON jobs BEGIN SELECT RAISE(ABORT, 'rewritten'); END")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        db.tidy().await.unwrap();
+
+        assert_eq!(listed_positions(&db).await, before);
+        sqlx::query("DROP TRIGGER no_rewrite")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        db.reorder("first", "down").await.unwrap();
+        db.insert_job(&queued("last"), false).await.unwrap();
+        assert_eq!(
+            ids(&db.queue().await.unwrap()),
+            ["job-0", "first", "job-1", "job-2", "job-3", "last"]
+        );
+        assert_eq!(db.history().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn tidy_repairs_shared_positions_with_or_without_a_queue_index() {
+        for index in [
+            "DROP INDEX IF EXISTS idx_jobs_queue",
+            "CREATE INDEX IF NOT EXISTS idx_jobs_queue ON jobs(queue_position, created_at) WHERE in_queue=1",
+        ] {
+            for (positions, order) in [
+                (
+                    &["-1", "-1", "2", "3", "3", "3", "9"][..],
+                    &[
+                        "job-1", "job-0", "job-2", "job-5", "job-4", "job-3", "job-6",
+                    ][..],
+                ),
+                (&["5", "5", "5", "9"], &["job-2", "job-1", "job-0", "job-3"]),
+            ] {
+                let (_directory, db) = open_with_positions(positions).await;
+                sqlx::query(index).execute(&db.pool).await.unwrap();
+
+                db.tidy().await.unwrap();
+
+                assert_eq!(listed_positions(&db).await, numbered(order), "{index}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tidy_repairs_unusable_positions() {
+        for (position, order) in [
+            ("1.5", ["job-1", "job-0", "job-2"]),
+            ("'abc'", ["job-1", "job-2", "job-0"]),
+            ("x'00'", ["job-1", "job-2", "job-0"]),
+            ("9223372036854775807", ["job-1", "job-2", "job-0"]),
+            ("-9223372036854775807 - 1", ["job-0", "job-1", "job-2"]),
+        ] {
+            let (_directory, db) = open_with_positions(&[position, "0", "7"]).await;
+
+            db.tidy().await.unwrap();
+
+            assert_eq!(listed_positions(&db).await, numbered(&order), "{position}");
+            db.insert_job(&queued("first"), true).await.unwrap();
+            db.insert_job(&queued("last"), false).await.unwrap();
+            let positions = listed_positions(&db).await;
+            assert_eq!(positions[0], ("first".into(), -1), "{position}");
+            assert_eq!(positions[4], ("last".into(), 3), "{position}");
+        }
     }
 
     #[tokio::test]
