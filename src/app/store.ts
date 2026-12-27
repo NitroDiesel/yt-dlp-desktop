@@ -83,7 +83,6 @@ interface AppState {
   settings?: AppSettings;
   /** Undefined while checking, empty if the command itself failed. */
   dependencies?: DependencyInfo[];
-  pendingAnalysis?: { url: string; noPlaylist: boolean };
   hardwareAcceleration?: HardwareAccelerationInfo;
   queue: DownloadJob[];
   history: DownloadJob[];
@@ -267,7 +266,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((state) => ({
       settingsOpen: true,
       newDownloadOpen: false,
-      pendingAnalysis: undefined,
       settingsSection: section ?? state.settingsSection,
     })),
   closeSettings: () => set({ settingsOpen: false }),
@@ -317,7 +315,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (get().isAnalyzing) void get().cancelAnalysis();
     set({
       newDownloadOpen: false,
-      pendingAnalysis: undefined,
       draftUrl: "",
       wholePlaylist: false,
       probe: undefined,
@@ -368,7 +365,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (draftUrl === previous) return;
     set({
       draftUrl,
-      pendingAnalysis: undefined,
       probe: undefined,
       analyzeError: undefined,
       isAnalyzing: false,
@@ -386,12 +382,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     // The daily update, Check again or a new path can overtake the startup scan.
     const revision = ++dependencyRevision;
     const dependencies = await appApi.refreshDependencies().catch(() => []);
-    if (revision !== dependencyRevision) return;
-    const { pendingAnalysis } = get();
-    set({ dependencies, pendingAnalysis: undefined });
-    if (pendingAnalysis && engineReady(dependencies)) {
-      void get().analyze(pendingAnalysis.url, pendingAnalysis.noPlaylist);
-    }
+    if (revision === dependencyRevision) set({ dependencies });
   },
   initialize: async () => {
     if (initializing || (get().initialized && !get().fatalError)) return;
@@ -438,12 +429,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
   analyze: async (url, noPlaylist = false) => {
-    const ready = engineReady(get().dependencies);
-    if (ready === undefined) {
-      set({ pendingAnalysis: { url, noPlaylist } });
-      return;
-    }
-    if (!ready) return;
+    // Don't wait for a running check. Rust reports a missing yt-dlp itself.
+    if (engineReady(get().dependencies) === false) return;
     const revision = get().analysisRevision + 1;
     set({
       isAnalyzing: true,
@@ -465,7 +452,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   cancelAnalysis: async () => {
     set((state) => ({
-      pendingAnalysis: undefined,
       analysisRevision: state.analysisRevision + 1,
       isAnalyzing: false,
       analyzeError: undefined,

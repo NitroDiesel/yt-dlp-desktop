@@ -920,16 +920,17 @@ export function NewDownloadDialog() {
   const proxied = Boolean(settings?.proxy?.trim());
   const thumbnail = proxied ? undefined : probe?.thumbnail;
 
-  const ytDlpReady = engineReady(dependencies);
-  const ffmpegReady = dependencies?.some(
+  // Only a finished check blocks anything. Reading a link doesn't wait for it.
+  const engineMissing = engineReady(dependencies) === false;
+  const ffmpegMissing = dependencies?.some(
     (tool) => tool.kind === "ffmpeg" && tool.status === "available",
-  );
+  ) === false;
   const picking = options.mode === "custom";
   const clipDisabledReason = probe?.isPlaylist
     ? "Clips work with one video at a time."
     : probe?.isLive
       ? "Live streams can't be trimmed before downloading."
-      : !ffmpegReady
+      : ffmpegMissing
         ? "Cutting a clip needs the bundled FFmpeg engine."
         : undefined;
   const clipValidation = useMemo(
@@ -993,7 +994,7 @@ export function NewDownloadDialog() {
   }
 
   function startAnalysis(value = link, whole = useAppStore.getState().wholePlaylist) {
-    if (!value || ytDlpReady === false) return;
+    if (!value || engineMissing) return;
     setClipDraft(undefined);
     if (isVideoInPlaylist(value) && !whole) void analyze(value, true);
     else void analyze(value);
@@ -1037,7 +1038,7 @@ export function NewDownloadDialog() {
   }
 
   async function submit(startImmediately: boolean) {
-    if (!probe || !destination || !ytDlpReady) return;
+    if (!probe || !destination || engineMissing) return;
     if (clipDraft && clipDisabledReason) return setSubmitError(clipDisabledReason);
     if (clipValidation?.kind === "invalid") return setSubmitError(clipValidation.message);
     const customFormat = picking
@@ -1091,7 +1092,7 @@ export function NewDownloadDialog() {
     }
   }
 
-  const blocked = !ytDlpReady || !destination || clipBlocked || sponsorIncomplete || Boolean(submitting);
+  const blocked = engineMissing || !destination || clipBlocked || sponsorIncomplete || Boolean(submitting);
 
   return (
     <dialog
@@ -1134,8 +1135,7 @@ export function NewDownloadDialog() {
           onPaste={onLinkPaste}
         />
 
-        {ytDlpReady === undefined && <p role="status">Checking the download engine…</p>}
-        {ytDlpReady === false && (
+        {engineMissing && (
           <div className="callout callout--warning">
             <strong>{dependencies?.length ? "The downloader couldn't start" : "Couldn't check the download engine"}</strong>
             <p>Check the download engine in Settings or choose a trusted replacement.</p>
@@ -1152,7 +1152,7 @@ export function NewDownloadDialog() {
           </div>
         )}
 
-        {analyzeError && (
+        {analyzeError && !engineMissing && (
           <div className="callout callout--error" role="alert">
             <strong>Couldn't read that link</strong>
             <p>{analyzeError}</p>
@@ -1252,7 +1252,7 @@ export function NewDownloadDialog() {
                       This source tops out at {maxHeight}p, so that is what you get.
                     </span>
                   )}
-                {options.quality === "best" && !picking && ffmpegReady === false && (
+                {options.quality === "best" && !picking && ffmpegMissing && (
                   <span className="field__help">Saves a single file until FFmpeg is available.</span>
                 )}
               </FormRow>
@@ -1441,7 +1441,7 @@ export function NewDownloadDialog() {
           <button
             type="button"
             className="button button--primary"
-            disabled={!link || !ytDlpReady || isAnalyzing}
+            disabled={!link || engineMissing || isAnalyzing}
             onClick={() => startAnalysis()}
           >
             {isAnalyzing ? "Reading link…" : "Analyze"}

@@ -61,7 +61,7 @@ Settings are one JSON document; fields added after a release carry serde default
 ## Resource use
 
 - The window subscribes to job events before requesting settings, queue, history and pause state. It keeps the latest event for each job while that snapshot loads. The snapshot never looks up tool paths or starts processes.
-- The window then requests tool versions in the background. Rust checks all four concurrently. "Check again", a changed tool path or a successful engine update starts a fresh scan. Only the latest scan updates the window. A link pasted while checking waits for yt-dlp to be ready and is forgotten if edited or dismissed.
+- The window then requests tool versions in the background. Rust checks all four concurrently. "Check again", a changed tool path or a successful engine update starts a fresh scan. Only the latest scan updates the window. Reading a link doesn't wait for the check. It is blocked only once yt-dlp is known to be missing.
 - GPU detection runs real test encodes, so it is deferred until something needs it (opening New download or Settings, or a GPU conversion job) and cached per FFmpeg binary for the session.
 - The UI subscribes to narrow store slices and memoizes download rows, so a progress event re-renders only the affected row, the status bar, and an open details panel.
 - No continuously running CSS animation: status icons are static, progress moves with `transform`, and the analysis skeleton uses a stepped pulse only while a link is being read. The clip playhead follows the preview with `requestAnimationFrame` only while it plays.

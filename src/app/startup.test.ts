@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { AppSettings, DependencyInfo, DownloadJob } from "../types/contracts";
+import type { AppSettings, DependencyInfo, DownloadJob, MediaProbe } from "../types/contracts";
 import { engineReady, useAppStore } from "./store";
 
 const api = vi.hoisted(() => ({
@@ -115,18 +115,20 @@ describe("Startup", () => {
     expect(state().hardwareAcceleration).toEqual(current);
   });
 
-  it.each(["ready", "edited", "closed", "missing"])(
-    "reads a pasted link only if it is still wanted and the engine is available (%s)",
-    async (outcome) => {
-      const url = "https://example.com/video";
-      state().openNewDownload(url);
-      expect(api.analyze).not.toHaveBeenCalled();
-      if (outcome === "edited") state().setDraftUrl("new link");
-      if (outcome === "closed") state().closeNewDownload();
-      api.refreshDependencies.mockResolvedValue(outcome === "missing" ? missing : ready);
-      await state().checkDependencies();
-      if (outcome === "ready") expect(api.analyze).toHaveBeenCalledWith(url, false);
-      else expect(api.analyze).not.toHaveBeenCalled();
-    },
-  );
+  it("reads a pasted link during the launch check and stops only when yt-dlp is missing", async () => {
+    const url = "https://example.com/video";
+    const tools = deferred<DependencyInfo[]>();
+    const probe = { url } as MediaProbe;
+    api.refreshDependencies.mockReturnValueOnce(tools.promise);
+    api.analyze.mockResolvedValue(probe);
+    await state().initialize();
+    state().openNewDownload(url);
+    await vi.waitFor(() => expect(state().probe).toBe(probe));
+    expect(state().dependencies).toBeUndefined();
+
+    tools.resolve(missing);
+    await vi.waitFor(() => expect(state().dependencies).toEqual(missing));
+    await state().analyze(url);
+    expect(api.analyze).toHaveBeenCalledOnce();
+  });
 });

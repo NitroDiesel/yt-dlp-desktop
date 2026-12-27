@@ -118,16 +118,21 @@ describe("NewDownloadDialog", () => {
       useAppStore.setState({ probe: { ...probe, url, ...next } });
     });
 
-  it("shows a pending check without claiming the engine is missing", () => {
+  it("works during the engine check and shows one warning if yt-dlp is missing", () => {
     useAppStore.setState({ dependencies: undefined, probe: undefined, draftUrl: probe.url });
     render(<NewDownloadDialog />);
-    expect(screen.getByText(/Checking the download engine/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeEnabled();
+    act(() => useAppStore.setState({ probe }));
+    expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
     expect(screen.queryByText(/couldn't start/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
 
+    act(() => useAppStore.setState({ probe: undefined, analyzeError: "yt-dlp is missing" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("yt-dlp is missing");
     act(() => useAppStore.setState({
       dependencies: [{ kind: "yt_dlp", status: "missing", source: "not_found" }],
     }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
     expect(screen.getByText(/couldn't start/)).toBeVisible();
     expect(screen.getByRole("button", { name: "Open Settings" })).toBeEnabled();
   });
