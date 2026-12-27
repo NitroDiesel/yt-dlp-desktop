@@ -4,17 +4,20 @@ import { findProblems, packages, textFiles } from "./verify-release.mjs";
 const TAG = "v1.2.3";
 const SUM = "a".repeat(64);
 const file = (suffix) => `yt-dlp.Desktop_1.2.3_${suffix}`;
+const link = (name) => `https://github.com/Owner/repo/releases/download/${TAG}/${name}`;
 
 function published() {
   const texts = Object.fromEntries(textFiles(TAG).map((name) => [name, `signature of ${name.replace(/\.sig$/, "")}\n`]));
   const sums = packages(TAG).map((name) => `${SUM}  ${name.replace(".", " ")}`).join("\n");
   for (const name of Object.keys(texts)) if (name.startsWith("SHA256SUMS")) texts[name] = sums;
   const update = (suffix) => ({
-    url: `https://github.com/o/r/releases/download/${TAG}/${file(suffix)}`,
+    url: link(file(suffix)),
     signature: `signature of ${file(suffix)}`,
   });
   const manifest = {
     version: "1.2.3",
+    pub_date: "2026-12-23T07:05:09Z",
+    notes: "See the release notes on GitHub.",
     platforms: {
       "windows-x86_64": update("x64-setup.exe"),
       "windows-x86_64-nsis": update("x64-setup.exe"),
@@ -31,7 +34,7 @@ function published() {
   const release = {
     draft: false,
     prerelease: false,
-    assets: names.map((name) => ({ name, digest: `sha256:${SUM}` })),
+    assets: names.map((name) => ({ name, digest: `sha256:${SUM}`, browser_download_url: link(name) })),
   };
   return { release, texts, manifest };
 }
@@ -56,10 +59,25 @@ describe("verify-release", () => {
     ["changed file", ({ release }) => (release.assets[0].digest = `sha256:${"b".repeat(64)}`), "Checksum doesn't match"],
     ["old version", ({ manifest }) => (manifest.version = "1.2.2"), "offers version 1.2.2"],
     ["old link", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = "https://x/v1.2.2/a"), "Wrong update link for linux-x86_64"],
+    ["link to another repository", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = link(file("amd64.AppImage")).replace("Owner", "other")), "Wrong update link for linux-x86_64:"],
+    ["link with the wrong file name case", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = link(file("amd64.appimage"))), "Wrong update link for linux-x86_64:"],
+    ["number as notes", ({ manifest }) => (manifest.notes = 5), "notes that aren't text"],
+    ["impossible date", ({ manifest }) => (manifest.pub_date = "2026-02-30T14:26:58Z"), "invalid pub_date"],
+    ["impossible month", ({ manifest }) => (manifest.pub_date = "2026-13-01T14:26:58Z"), "invalid pub_date"],
+    ["impossible hour", ({ manifest }) => (manifest.pub_date = "2026-12-23T24:00:00Z"), "invalid pub_date"],
+    ["date without a time zone", ({ manifest }) => (manifest.pub_date = "2026-12-23T07:05:09"), "invalid pub_date"],
     ["wrong signature", ({ manifest }) => (manifest.platforms["darwin-aarch64"].signature = "x"), "Wrong update signature for darwin-aarch64"],
     ["missing platform", ({ manifest }) => delete manifest.platforms["linux-x86_64-deb"], "Wrong update link for linux-x86_64-deb"],
   ])("reports a %s", (_, change, problem) => {
     expect(check(change).join("\n")).toContain(problem);
+  });
+
+  it.each([
+    ["a different case in the owner name", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = link(file("amd64.AppImage")).replace("Owner", "owner"))],
+    ["no notes or date", ({ manifest }) => { delete manifest.notes; delete manifest.pub_date; }],
+    ["a date with an offset", ({ manifest }) => (manifest.pub_date = "2028-02-29T23:30:00.5-08:00")],
+  ])("accepts %s", (_, change) => {
+    expect(check(change)).toEqual([]);
   });
 
   it("reports a release that isn't the latest", () => {

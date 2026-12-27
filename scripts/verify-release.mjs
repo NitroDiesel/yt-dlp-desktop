@@ -45,6 +45,19 @@ export function textFiles(tag) {
   ];
 }
 
+// GitHub ignores case in the owner and repository, but not in the rest of a link.
+const sameLink = (...urls) => {
+  const [a, b] = urls.map((url) => String(url).replace(/^https:\/\/github\.com(\/[^/]+){2}/i, (start) => start.toLowerCase()));
+  return a === b;
+};
+
+// Date turns February 30 into March 2, so the day must come back unchanged.
+function isRfc3339(text) {
+  const [, day] =
+    /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3])(:[0-5]\d){2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/i.exec(text) ?? [];
+  return Boolean(day && new Date(day).toJSON()?.startsWith(day));
+}
+
 /** Everything wrong with a release. `texts` maps each of `textFiles` to its content. */
 export function findProblems(tag, release, latestTag, texts) {
   const problems = [];
@@ -54,6 +67,7 @@ export function findProblems(tag, release, latestTag, texts) {
   expect(latestTag === tag, `The latest release is ${latestTag}, so apps won't be offered ${tag}.`);
 
   const digests = new Map(release.assets.map((asset) => [asset.name, asset.digest]));
+  const links = new Map(release.assets.map((asset) => [asset.name, asset.browser_download_url]));
   const expected = [...packages(tag), ...textFiles(tag), SOURCES];
   for (const name of expected) expect(digests.has(name), `Missing: ${name}`);
   for (const name of digests.keys()) expect(expected.includes(name), `Unexpected file: ${name}`);
@@ -80,12 +94,16 @@ export function findProblems(tag, release, latestTag, texts) {
     problems.push("latest.json is not valid JSON.");
   }
   expect(manifest.version === tag.slice(1), `latest.json offers version ${manifest.version}.`);
+  // The updater rejects the whole manifest if either of these optional fields is invalid.
+  const { notes, pub_date: date } = manifest;
+  expect(notes == null || typeof notes === "string", "latest.json has notes that aren't text.");
+  expect(date == null || isRfc3339(date), `latest.json has an invalid pub_date: ${date}`);
   const platforms = manifest.platforms ?? {};
   for (const name of Object.keys(platforms)) expect(name in UPDATES, `Unexpected update platform: ${name}`);
   for (const [platform, suffix] of Object.entries(UPDATES)) {
     const name = packageName(tag, suffix);
     const { url, signature } = platforms[platform] ?? {};
-    expect(url?.endsWith(`/releases/download/${tag}/${name}`), `Wrong update link for ${platform}: ${url}`);
+    expect(url && sameLink(url, links.get(name)), `Wrong update link for ${platform}: ${url}`);
     expect(
       signature && signature === texts[`${name}.sig`]?.trim(),
       `Wrong update signature for ${platform}.`,
