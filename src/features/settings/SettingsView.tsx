@@ -459,9 +459,12 @@ export function SettingsView() {
       setEngineUpdate({
         state: "done",
         message:
-          after !== before
-            ? `Updated yt-dlp to ${after}.`
-            : `yt-dlp ${after} is the latest version.`,
+          // Unknown while the launch check runs, or if it failed.
+          before === undefined
+            ? `yt-dlp ${after} is ready.`
+            : after !== before
+              ? `Updated yt-dlp to ${after}.`
+              : `yt-dlp ${after} is the latest version.`,
       });
     } catch (error) {
       setEngineUpdate({ state: "error", message: String(error) });
