@@ -42,12 +42,12 @@ impl DependencyManager {
         unix_now().saturating_sub(last) >= ENGINE_UPDATE_INTERVAL.as_secs()
     }
 
-    /// Brings the writable copy of yt-dlp up to date and returns its version.
+    /// Brings the writable copy of yt-dlp up to date.
     /// The copy starts as the bundled build, and is replaced by it whenever the
     /// bundled build is newer. yt-dlp's own updater then fetches the latest
     /// stable release and checks it against the release's SHA2-256SUMS before
     /// swapping it in.
-    pub async fn update_yt_dlp(&self, proxy: Option<&str>) -> AppResult<Option<String>> {
+    pub async fn update_yt_dlp(&self, proxy: Option<&str>) -> AppResult<()> {
         let name = executable_name("yt-dlp");
         let bundled = self.bundled_dir.join(name);
         let managed = self.engine_dir.join(name);
@@ -110,7 +110,7 @@ impl DependencyManager {
                 "yt-dlp could not update: {reason}"
             )));
         }
-        Ok(version_of(&managed).await)
+        Ok(())
     }
 
     /// Version-checks every tool concurrently; yt-dlp's cold start dominates the wall time.
