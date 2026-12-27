@@ -26,6 +26,15 @@ try {
   $ffmpegTarget = $manifest.ffmpeg.targets.$Target
   if (-not $ytTarget -or -not $denoTarget -or -not $ffmpegTarget) { throw "Unsupported sidecar target: $Target" }
 
+  if ($Target -match "windows") {
+    $pinned = @($ffmpegTarget.artifacts.libraries | ForEach-Object { Split-Path -Leaf $_ })
+    foreach ($file in Get-ChildItem -LiteralPath $targetDirectory -Filter *.dll -Force) {
+      if ($file.Name -notin $pinned -or $file.Attributes -band [System.IO.FileAttributes]::ReparsePoint -or $file.PSIsContainer) {
+        throw "Unexpected DLL in sidecar folder: $($file.FullName). Check the file and move it aside before preparing sidecars."
+      }
+    }
+  }
+
   $ytDownload = Join-Path $temporaryDirectory $ytTarget.asset
   Get-VerifiedFile -Uri "https://github.com/yt-dlp/yt-dlp/releases/download/$($manifest.ytDlp.version)/$($ytTarget.asset)" -Destination $ytDownload -ExpectedHash $ytTarget.sha256
   $ytExtension = if ($Target -match "windows") { ".exe" } else { "" }
@@ -66,7 +75,6 @@ try {
       if (($expected -join ", ") -ne ($found -join ", ")) {
         throw "FFmpeg archive '$($artifact.asset)' contains the DLLs [$($found -join ', ')], but packaging/components.json lists [$($expected -join ', ')]."
       }
-      Get-ChildItem -LiteralPath $targetDirectory -Filter *.dll | Remove-Item -Force
       foreach ($library in $found) {
         Copy-Item -LiteralPath (Join-Path $libraryDirectory $library) -Destination (Join-Path $targetDirectory $library) -Force
       }
