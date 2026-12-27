@@ -67,6 +67,7 @@ Settings are one JSON document; fields added after a release carry serde default
 - Backdrop blur is drawn only behind an open modal.
 - Sidebar counts are tallied without sorting, since they recompute on every progress event.
 - Analysis picks the smallest thumbnail at least 240px wide, and rows load it lazily, so a long list decodes small images. The clip preview attaches its stream only while the clip editor is open and releases the buffers when it closes.
+- At launch the last used download folder gets one second to answer. It is forgotten if it is gone, and kept if it doesn't answer, as on a disconnected network drive.
 - Release builds use link-time optimization, one codegen unit, and stripped symbols for a smaller binary.
 
 Schema changes must be additive migrations. Released migrations are immutable. A future change that cannot be rolled back must include a backup/export path before the migration ships.

@@ -125,7 +125,7 @@ impl AppService {
         db.tidy().await?;
         let queue_paused = db.state(QUEUE_PAUSED).await?.as_deref() == Some("true");
         let mut settings = db.settings().await?;
-        if restore_last_download_directory(&mut settings).await {
+        if restore_last_download_directory(&mut settings, is_folder).await {
             db.save_settings(&settings).await?;
         }
         let executable = std::env::current_exe().map_err(|error| {
@@ -1115,7 +1115,22 @@ fn validate_settings(settings: &AppSettings) -> AppResult<()> {
     Ok(())
 }
 
-async fn restore_last_download_directory(settings: &mut AppSettings) -> bool {
+async fn is_folder(path: PathBuf) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// How long launch waits for the last used folder.
+const FOLDER_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Forgets a last used folder that is gone. The window stays blank until this
+/// returns, and a disconnected network drive can take over 20 seconds to answer,
+/// so a folder that doesn't answer in time is kept: it may be back by the next download.
+async fn restore_last_download_directory(
+    settings: &mut AppSettings,
+    is_folder: impl AsyncFn(PathBuf) -> bool,
+) -> bool {
     let original = settings.last_download_directory.clone();
     let had_legacy_directories = !settings.legacy_recent_download_directories.is_empty();
     let mut candidates = Vec::new();
@@ -1128,9 +1143,9 @@ async fn restore_last_download_directory(settings: &mut AppSettings) -> bool {
     for directory in candidates {
         let path = PathBuf::from(&directory);
         if path.is_absolute()
-            && tokio::fs::metadata(&path)
+            && tokio::time::timeout(FOLDER_CHECK_TIMEOUT, is_folder(path))
                 .await
-                .is_ok_and(|metadata| metadata.is_dir())
+                .unwrap_or(true)
         {
             settings.last_download_directory = Some(directory);
             break;
@@ -1235,6 +1250,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_on_a_disconnected_drive_is_kept_without_holding_up_launch() {
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut settings = AppSettings {
+            last_download_directory: Some(folder.clone()),
+            ..AppSettings::default()
+        };
+        let restore =
+            restore_last_download_directory(&mut settings, async |_| std::future::pending().await);
+        let changed = tokio::time::timeout(Duration::from_secs(5), restore)
+            .await
+            .expect("launch must not wait for the drive to answer");
+        assert!(!changed, "the saved settings stay as they are");
+        assert_eq!(settings.last_download_directory, Some(folder));
+    }
+
+    #[tokio::test]
     async fn last_download_directory_is_restored_or_cleared_when_deleted() {
         let root = tempfile::tempdir().unwrap();
         let saved = root.path().join("saved-videos");
@@ -1244,11 +1275,11 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(!restore_last_download_directory(&mut settings).await);
+        assert!(!restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
 
         fs::remove_dir(&saved).unwrap();
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert!(settings.last_download_directory.is_none());
     }
 
@@ -1262,7 +1293,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
         assert!(settings.legacy_recent_download_directories.is_empty());
     }
