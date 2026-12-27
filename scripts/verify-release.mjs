@@ -46,13 +46,12 @@ export function textFiles(tag) {
 }
 
 // GitHub ignores case in the owner and repository, but not in the rest of a link.
-const sameLink = (...urls) => {
-  const [a, b] = urls.map((url) => String(url).replace(/^https:\/\/github\.com(\/[^/]+){2}/i, (start) => start.toLowerCase()));
-  return a === b;
-};
+const normalizeLink = (url) =>
+  url.replace(/^https:\/\/github\.com(\/[^/]+){2}/i, (start) => start.toLowerCase());
 
 // Date turns February 30 into March 2, so the day must come back unchanged.
 function isRfc3339(text) {
+  if (typeof text !== "string") return false;
   const [, day] =
     /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3])(:[0-5]\d){2}(\.\d+)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/i.exec(text) ?? [];
   return Boolean(day && new Date(day).toJSON()?.startsWith(day));
@@ -87,23 +86,29 @@ export function findProblems(tag, release, latestTag, texts) {
     }
   }
 
-  let manifest = {};
+  let manifest;
   try {
     manifest = JSON.parse(texts["latest.json"] ?? "");
   } catch {
-    problems.push("latest.json is not valid JSON.");
+    return [...problems, "latest.json is not valid JSON."];
   }
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest))
+    return [...problems, "latest.json must contain an object."];
   expect(manifest.version === tag.slice(1), `latest.json offers version ${manifest.version}.`);
   // The updater rejects the whole manifest if either of these optional fields is invalid.
   const { notes, pub_date: date } = manifest;
   expect(notes == null || typeof notes === "string", "latest.json has notes that aren't text.");
   expect(date == null || isRfc3339(date), `latest.json has an invalid pub_date: ${date}`);
   const platforms = manifest.platforms ?? {};
-  for (const name of Object.keys(platforms)) expect(name in UPDATES, `Unexpected update platform: ${name}`);
+  for (const name of Object.keys(platforms)) expect(Object.hasOwn(UPDATES, name), `Unexpected update platform: ${name}`);
   for (const [platform, suffix] of Object.entries(UPDATES)) {
     const name = packageName(tag, suffix);
     const { url, signature } = platforms[platform] ?? {};
-    expect(url && sameLink(url, links.get(name)), `Wrong update link for ${platform}: ${url}`);
+    const expectedUrl = links.get(name);
+    expect(
+      typeof url === "string" && expectedUrl && normalizeLink(url) === normalizeLink(expectedUrl),
+      `Wrong update link for ${platform}: ${url}`,
+    );
     expect(
       signature && signature === texts[`${name}.sig`]?.trim(),
       `Wrong update signature for ${platform}.`,

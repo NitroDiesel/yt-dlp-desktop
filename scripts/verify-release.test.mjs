@@ -51,6 +51,10 @@ describe("verify-release", () => {
     expect(check()).toEqual([]);
   });
 
+  it("reports a null manifest", () => {
+    expect(check((fixture) => (fixture.manifest = null))).toContain("latest.json must contain an object.");
+  });
+
   it.each([
     ["draft", ({ release }) => (release.draft = true), "draft"],
     ["prerelease", ({ release }) => (release.prerelease = true), "prerelease"],
@@ -62,6 +66,12 @@ describe("verify-release", () => {
     ["link to another repository", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = link(file("amd64.AppImage")).replace("Owner", "other")), "Wrong update link for linux-x86_64:"],
     ["link with the wrong file name case", ({ manifest }) => (manifest.platforms["linux-x86_64"].url = link(file("amd64.appimage"))), "Wrong update link for linux-x86_64:"],
     ["number as notes", ({ manifest }) => (manifest.notes = 5), "notes that aren't text"],
+    ["date in an array", ({ manifest }) => (manifest.pub_date = [manifest.pub_date]), "invalid pub_date"],
+    ["link in an array", ({ manifest }) => {
+      const update = manifest.platforms["linux-x86_64"];
+      update.url = [update.url];
+    }, "Wrong update link for linux-x86_64"],
+    ["inherited platform name", ({ manifest }) => (manifest.platforms.constructor = {}), "Unexpected update platform: constructor"],
     ["impossible date", ({ manifest }) => (manifest.pub_date = "2026-02-30T14:26:58Z"), "invalid pub_date"],
     ["impossible month", ({ manifest }) => (manifest.pub_date = "2026-13-01T14:26:58Z"), "invalid pub_date"],
     ["impossible hour", ({ manifest }) => (manifest.pub_date = "2026-12-23T24:00:00Z"), "invalid pub_date"],
