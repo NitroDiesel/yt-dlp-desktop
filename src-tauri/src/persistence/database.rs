@@ -1,4 +1,4 @@
-use std::{path::Path, str::FromStr};
+use std::{collections::HashMap, path::Path, str::FromStr};
 
 use chrono::Utc;
 use sqlx::{
@@ -7,7 +7,7 @@ use sqlx::{
 };
 
 use crate::{
-    domain::{AppSettings, DownloadJob, JobStatus},
+    domain::{AppSettings, DownloadJob, JobStatus, RemovalOutcome, RemovalResult},
     error::{AppError, AppResult},
 };
 
@@ -246,6 +246,51 @@ impl Database {
         Ok(())
     }
 
+    /// Takes completed and waiting downloads off every list in one transaction, so
+    /// either all of them go or none do. Running and stopped ones stay. Every
+    /// requested ID gets an outcome, read back from the database.
+    pub async fn remove_unstopped(&self, ids: &[String]) -> AppResult<Vec<RemovalResult>> {
+        if ids.len() > MAX_REMOVAL_BATCH {
+            return Err(AppError::Validation(format!(
+                "At most {MAX_REMOVAL_BATCH} downloads can be removed at once"
+            )));
+        }
+        let selected = serde_json::to_string(ids)?;
+        // Takes the write lock first, so no status can change before the delete.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // History entries go with their job (ON DELETE CASCADE).
+        let removed = sqlx::query_scalar::<_, String>("DELETE FROM jobs WHERE id IN (SELECT value FROM json_each(?)) AND status IN ('completed','queued') RETURNING id")
+            .bind(&selected)
+            .fetch_all(&mut *transaction)
+            .await?;
+        let left = sqlx::query_as::<_, (String, String)>(
+            "SELECT id, status FROM jobs WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&selected)
+        .fetch_all(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+
+        let mut outcomes: HashMap<String, RemovalOutcome> = removed
+            .into_iter()
+            .map(|id| (id, RemovalOutcome::Removed))
+            .collect();
+        outcomes.extend(left.into_iter().map(|(id, status)| {
+            let outcome = match status.as_str() {
+                "analyzing" | "downloading" | "post_processing" => RemovalOutcome::Running,
+                _ => RemovalOutcome::Kept,
+            };
+            (id, outcome)
+        }));
+        Ok(ids
+            .iter()
+            .map(|id| RemovalResult {
+                job_id: id.clone(),
+                outcome: outcomes.get(id).copied().unwrap_or(RemovalOutcome::Missing),
+            })
+            .collect())
+    }
+
     /// Swaps a queued download with its queued neighbour, in one transaction.
     pub async fn reorder(&self, id: &str, direction: &str) -> AppResult<()> {
         let mut transaction = self.pool.begin().await?;
@@ -282,6 +327,9 @@ impl Database {
         Ok(())
     }
 }
+
+/// Keeps each transaction, and the wait it causes for other writes, short.
+const MAX_REMOVAL_BATCH: usize = 500;
 
 /// Downloads in neither the queue list nor history. Running downloads are always
 /// listed, so deleting these never touches active work.
@@ -582,6 +630,182 @@ mod tests {
             db.state("unreadable_settings").await.unwrap().as_deref(),
             Some("{\"accent\":42}")
         );
+    }
+
+    async fn finished(db: &Database, id: &str, status: JobStatus, output: Option<&Path>) {
+        let job = DownloadJob {
+            id: id.into(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            output_path: output.map(|path| path.to_string_lossy().into_owned()),
+            ..job(status)
+        };
+        db.insert_job(&job, false).await.unwrap();
+        db.update_job(&job).await.unwrap();
+    }
+
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    async fn integrity(db: &Database) -> (String, i64) {
+        let check = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        let orphans = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM history WHERE job_id NOT IN (SELECT id FROM jobs)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        (check, orphans)
+    }
+
+    #[tokio::test]
+    async fn batch_removal_takes_only_selected_completed_and_waiting_downloads() {
+        let (directory, db) = open().await;
+        let shared = directory.path().join("shared.mp4");
+        let partials = directory.path().join(".yt-dlp-desktop-0123456789abcdef");
+        let partial = partials.join("video.mp4.part");
+        std::fs::create_dir(&partials).unwrap();
+        std::fs::write(&shared, b"finished file").unwrap();
+        std::fs::write(&partial, b"partial file").unwrap();
+        for id in ["done", "unselected"] {
+            finished(&db, id, JobStatus::Completed, Some(&shared)).await;
+        }
+        for (id, status) in [
+            ("failed", JobStatus::Failed),
+            ("cancelled", JobStatus::Cancelled),
+        ] {
+            finished(&db, id, status, None).await;
+        }
+        for id in ["waiting", "unselected waiting", "claimed", "odd"] {
+            db.insert_job(&queued(id), false).await.unwrap();
+        }
+        for (id, status) in [
+            ("analyzing", JobStatus::Analyzing),
+            ("converting", JobStatus::PostProcessing),
+            ("interrupted", JobStatus::Interrupted),
+        ] {
+            let job = DownloadJob {
+                id: id.into(),
+                ..job(status)
+            };
+            db.insert_job(&job, false).await.unwrap();
+        }
+        // It was waiting when it was selected, and started before the request arrived.
+        assert!(db.claim("claimed", "2026-12-27T00:00:00Z").await.unwrap());
+        sqlx::query("UPDATE jobs SET status='from a newer version' WHERE id='odd'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let queue_before = db.queue().await.unwrap();
+        let history_before = db.history().await.unwrap();
+
+        let results = db
+            .remove_unstopped(&strings(&[
+                "done",
+                "waiting",
+                "gone",
+                "done",
+                "claimed",
+                "analyzing",
+                "converting",
+                "failed",
+                "cancelled",
+                "interrupted",
+                "odd",
+            ]))
+            .await
+            .unwrap();
+
+        // The exact shape the UI reads, in request order.
+        assert_eq!(
+            serde_json::to_value(&results).unwrap(),
+            serde_json::json!([
+                {"jobId": "done", "outcome": "removed"},
+                {"jobId": "waiting", "outcome": "removed"},
+                {"jobId": "gone", "outcome": "missing"},
+                {"jobId": "done", "outcome": "removed"},
+                {"jobId": "claimed", "outcome": "running"},
+                {"jobId": "analyzing", "outcome": "running"},
+                {"jobId": "converting", "outcome": "running"},
+                {"jobId": "failed", "outcome": "kept"},
+                {"jobId": "cancelled", "outcome": "kept"},
+                {"jobId": "interrupted", "outcome": "kept"},
+                {"jobId": "odd", "outcome": "kept"},
+            ])
+        );
+        let without_removed = |jobs: Vec<DownloadJob>| -> Vec<DownloadJob> {
+            jobs.into_iter()
+                .filter(|job| job.id != "done" && job.id != "waiting")
+                .collect()
+        };
+        assert_eq!(db.queue().await.unwrap(), without_removed(queue_before));
+        assert_eq!(db.history().await.unwrap(), without_removed(history_before));
+        for id in ["done", "waiting"] {
+            assert!(matches!(db.job(id).await, Err(AppError::NotFound)));
+        }
+        assert_eq!(integrity(&db).await, ("ok".into(), 0));
+        assert_eq!(std::fs::read(&shared).unwrap(), b"finished file");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"partial file");
+    }
+
+    #[tokio::test]
+    async fn a_batch_removal_that_fails_midway_changes_nothing_and_can_be_retried() {
+        let (directory, db) = open().await;
+        let selected = strings(&["a", "b", "c", "d"]);
+        for id in &selected {
+            finished(&db, id, JobStatus::Completed, None).await;
+        }
+        // Fails once two rows are already deleted.
+        sqlx::query("CREATE TRIGGER fail_midway BEFORE DELETE ON jobs WHEN (SELECT COUNT(*) FROM jobs) <= 2 BEGIN SELECT RAISE(ABORT, 'disk trouble'); END")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let before = (db.queue().await.unwrap(), db.history().await.unwrap());
+
+        let error = db.remove_unstopped(&selected).await.unwrap_err();
+        assert!(error.to_string().contains("disk trouble"), "{error}");
+        db.pool.close().await;
+
+        let db = Database::connect(&directory.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        assert_eq!(integrity(&db).await, ("ok".into(), 0));
+        assert_eq!(
+            (db.queue().await.unwrap(), db.history().await.unwrap()),
+            before
+        );
+
+        sqlx::query("DROP TRIGGER fail_midway")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        for expected in [RemovalOutcome::Removed, RemovalOutcome::Missing] {
+            let results = db.remove_unstopped(&selected).await.unwrap();
+            assert!(results.iter().all(|result| result.outcome == expected));
+        }
+        assert!(db.queue().await.unwrap().is_empty());
+        assert!(db.history().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_removal_refuses_more_than_its_limit() {
+        let (_directory, db) = open().await;
+        finished(&db, "a", JobStatus::Completed, None).await;
+        let mut ids = vec!["a".to_string(); MAX_REMOVAL_BATCH + 1];
+        assert!(matches!(
+            db.remove_unstopped(&ids).await,
+            Err(AppError::Validation(_))
+        ));
+        assert!(db.job("a").await.is_ok());
+        ids.pop();
+        assert_eq!(
+            db.remove_unstopped(&ids).await.unwrap().len(),
+            MAX_REMOVAL_BATCH
+        );
+        assert!(db.remove_unstopped(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

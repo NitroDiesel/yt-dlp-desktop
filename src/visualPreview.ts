@@ -183,7 +183,7 @@ export async function installVisualPreview() {
   }
   if (params.get("theme") === "light") snapshot.settings.theme = "light";
   mockIPC(
-    (command) => {
+    (command, payload) => {
       switch (command) {
         case "initialize_app":
           return snapshot;
@@ -198,6 +198,8 @@ export async function installVisualPreview() {
           return snapshot.dependencies;
         case "refresh_hardware_acceleration":
           return snapshot.hardwareAcceleration;
+        case "remove_unstopped_jobs":
+          return (payload as { jobIds: string[] }).jobIds.map((jobId) => ({ jobId, outcome: "removed" }));
         case "reorder_job":
           return snapshot.queue;
         case "save_settings":

@@ -7,6 +7,9 @@ import { RemoveDownloadDialog } from "./RemoveDownloadDialog";
 
 const mocks = vi.hoisted(() => ({
   removeQueueJob: vi.fn().mockResolvedValue(undefined),
+  removeUnstoppedJobs: vi.fn(async (jobIds: string[]) =>
+    jobIds.map((jobId) => ({ jobId, outcome: "removed" })),
+  ),
   removeHistory: vi.fn().mockResolvedValue(undefined),
   trashJobOutput: vi.fn().mockResolvedValue(undefined),
 }));
@@ -190,7 +193,9 @@ describe("Removing several downloads", () => {
     await user.click(screen.getByRole("button", { name: "Remove" }));
 
     expect(mocks.trashJobOutput).not.toHaveBeenCalled();
-    expect(mocks.removeHistory).toHaveBeenCalledTimes(4);
+    expect(mocks.removeUnstoppedJobs.mock.calls).toEqual([[["finished", "second", "playlist"]]]);
+    // A stopped download goes on its own, which cleans up its partial files.
+    expect(mocks.removeHistory.mock.calls).toEqual([["failed"]]);
     expect(mocks.removeQueueJob).not.toHaveBeenCalled();
     expect(useAppStore.getState().history).toEqual([]);
     expect(useAppStore.getState().queue).toEqual([running]);
@@ -209,6 +214,7 @@ describe("Removing several downloads", () => {
       "finished",
       "second",
     ]);
+    expect(mocks.removeUnstoppedJobs).not.toHaveBeenCalled();
     expect(useAppStore.getState().history).toEqual([]);
   });
 
