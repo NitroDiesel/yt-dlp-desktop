@@ -211,7 +211,8 @@ async fn a_surviving_grandchild_does_not_block_completion() {
         folder.path().into(),
         OsString::from("https://example.test/lingering"),
     ];
-    let (outcome, _) = tokio::time::timeout(Duration::from_secs(10), run(&fake_engine(), args))
+    // Waiting for one pipe takes up to 4 seconds; both must be waited for at once.
+    let (outcome, _) = tokio::time::timeout(Duration::from_secs(7), run(&fake_engine(), args))
         .await
         .expect("the runner waited for the grandchild");
     assert!(outcome.error.is_none());

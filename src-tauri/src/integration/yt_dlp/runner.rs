@@ -122,8 +122,7 @@ pub async fn run_download(
             None
         }
     };
-    drain(pid, stdout_task).await;
-    drain(pid, stderr_task).await;
+    tokio::join!(drain(pid, stdout_task), drain(pid, stderr_task));
 
     let Some(status) = status else {
         if let Some(folder) = &staging {
