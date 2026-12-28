@@ -160,7 +160,11 @@ jobs:
         if: runner.os != 'Windows'
         run: bash ./scripts/verify-sidecars.sh '${{ matrix.target }}'
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features -- -D warnings
+      # Our code has no CPU-specific parts, so the Apple silicon job lints exactly
+      # what this one would. The Intel runner still compiles and tests everything.
+      - name: Run Clippy
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features
       # The single-instance lock is a name on the D-Bus session bus, so this test gets its own bus.
       - name: Test single instance on Linux
