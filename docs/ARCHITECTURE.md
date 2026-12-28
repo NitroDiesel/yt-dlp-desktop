@@ -83,6 +83,8 @@ Settings are one JSON document; fields added after a release carry serde default
 
 Schema changes must be additive migrations. Released migrations are immutable. A future change that cannot be rolled back must include a backup/export path before the migration ships.
 
+The initial queue and history snapshot uses `null` for deferred diagnostic lines and `[]` for an empty log. Rust validates each record while streaming it. Expanding Technical details fetches the saved lines for that listed job ID. Live events and database writes still carry full logs.
+
 ## Security boundaries
 
 - No shell command strings are constructed.

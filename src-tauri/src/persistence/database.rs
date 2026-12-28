@@ -1,13 +1,14 @@
 use std::{path::Path, str::FromStr};
 
 use chrono::Utc;
+use futures::TryStreamExt;
 use sqlx::{
     Row, SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 
 use crate::{
-    domain::{AppSettings, DownloadJob, JobStatus},
+    domain::{AppSettings, DownloadJob, JobStatus, SnapshotJob},
     error::{AppError, AppResult},
 };
 
@@ -195,13 +196,46 @@ impl Database {
         Ok(())
     }
 
+    pub async fn snapshot_queue(&self) -> AppResult<Vec<SnapshotJob>> {
+        self.snapshot_jobs(QUEUE).await
+    }
+
+    pub async fn snapshot_history(&self) -> AppResult<Vec<SnapshotJob>> {
+        self.snapshot_jobs(HISTORY).await
+    }
+
+    // Validate the same fields as a full read, but release each diagnostic
+    // tail as we go instead of collecting all the JSON and all the strings.
+    async fn snapshot_jobs(&self, sql: &'static str) -> AppResult<Vec<SnapshotJob>> {
+        let mut rows = sqlx::query(sql).fetch(&self.pool);
+        let mut jobs = Vec::new();
+        while let Some(row) = rows.try_next().await? {
+            match decode_job(&row, |lines| lines.is_empty().then_some(lines)) {
+                Ok(job) => jobs.push(job),
+                Err(error) => eprintln!("Skipping an unreadable download record: {error}"),
+            }
+        }
+        Ok(jobs)
+    }
+
+    pub async fn job_diagnostics(&self, id: uuid::Uuid) -> AppResult<Vec<String>> {
+        let row = sqlx::query(
+            "SELECT * FROM jobs WHERE id=? AND
+             (in_queue=1 OR EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id))",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+        Ok(job_from_row(&row)?.diagnostics)
+    }
+
     pub async fn queue(&self) -> AppResult<Vec<DownloadJob>> {
-        self.load_jobs("SELECT * FROM jobs WHERE in_queue=1 ORDER BY queue_position, created_at")
-            .await
+        self.load_jobs(QUEUE).await
     }
 
     pub async fn history(&self) -> AppResult<Vec<DownloadJob>> {
-        self.load_jobs("SELECT jobs.* FROM jobs JOIN history ON history.job_id=jobs.id ORDER BY history.finished_at DESC").await
+        self.load_jobs(HISTORY).await
     }
 
     /// Keep one entry per listed job, including IDs whose saved request no
@@ -321,6 +355,9 @@ impl Database {
     }
 }
 
+const QUEUE: &str = "SELECT * FROM jobs WHERE in_queue=1 ORDER BY queue_position, created_at";
+const HISTORY: &str = "SELECT jobs.* FROM jobs JOIN history ON history.job_id=jobs.id ORDER BY history.finished_at DESC";
+
 /// Downloads in neither the queue list nor history. Running downloads are always
 /// listed, so deleting these never touches active work.
 const DELETE_UNLISTED: &str = "DELETE FROM jobs WHERE in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
@@ -362,6 +399,13 @@ fn readable_jobs(rows: &[sqlx::sqlite::SqliteRow]) -> Vec<DownloadJob> {
 }
 
 fn job_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<DownloadJob> {
+    decode_job(row, std::convert::identity)
+}
+
+fn decode_job<D>(
+    row: &sqlx::sqlite::SqliteRow,
+    diagnostics: impl FnOnce(Vec<String>) -> D,
+) -> AppResult<DownloadJob<D>> {
     let status = match row.get::<String, _>("status").as_str() {
         "queued" => JobStatus::Queued,
         "analyzing" => JobStatus::Analyzing,
@@ -389,7 +433,7 @@ fn job_from_row(row: &sqlx::sqlite::SqliteRow) -> AppResult<DownloadJob> {
         output_path: row.get("output_path"),
         error_category: row.get("error_category"),
         error_message: row.get("error_message"),
-        diagnostics: serde_json::from_str(&row.get::<String, _>("diagnostics_json"))?,
+        diagnostics: diagnostics(serde_json::from_str(row.try_get("diagnostics_json")?)?),
     })
 }
 
@@ -443,6 +487,42 @@ mod tests {
             error_message: None,
             diagnostics: vec![],
         }
+    }
+
+    #[tokio::test]
+    async fn snapshots_defer_saved_lines_without_changing_the_full_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::connect(&directory.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let mut saved = job(JobStatus::Completed);
+        let id = uuid::Uuid::new_v4();
+        saved.id = id.to_string();
+        saved.finished_at = Some(Utc::now().to_rfc3339());
+        db.insert_job(&saved, false).await.unwrap();
+        assert_eq!(
+            db.snapshot_queue().await.unwrap()[0].diagnostics,
+            Some(vec![])
+        );
+        saved.diagnostics = vec!["saved line".into()];
+        db.update_job(&saved).await.unwrap();
+        assert!(db.snapshot_queue().await.unwrap()[0].diagnostics.is_none());
+        assert!(
+            db.snapshot_history().await.unwrap()[0]
+                .diagnostics
+                .is_none()
+        );
+        db.hide_job(&saved.id).await.unwrap();
+        assert_eq!(db.job_diagnostics(id).await.unwrap(), saved.diagnostics);
+        assert_eq!(
+            db.job(&saved.id).await.unwrap().diagnostics,
+            saved.diagnostics
+        );
+        db.remove_history(&saved.id).await.unwrap();
+        assert!(matches!(
+            db.job_diagnostics(id).await,
+            Err(AppError::NotFound)
+        ));
     }
 
     #[tokio::test]

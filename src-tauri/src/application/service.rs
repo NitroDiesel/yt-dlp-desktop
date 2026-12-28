@@ -159,8 +159,8 @@ impl AppService {
         let settings = self.settings.read().await.clone();
         Ok(AppSnapshot {
             settings,
-            queue: self.db.queue().await?,
-            history: self.db.history().await?,
+            queue: self.db.snapshot_queue().await?,
+            history: self.db.snapshot_history().await?,
             hardware_acceleration: HardwareAccelerationInfo::checking(),
             queue_paused: self.queue_paused.load(Ordering::SeqCst),
         })
