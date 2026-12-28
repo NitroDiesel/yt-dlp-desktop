@@ -33,7 +33,7 @@ A fresh installation must be ready to use. yt-dlp, Deno, FFmpeg, and FFprobe shi
 
 ## Completion criteria
 
-Before proposing a merge, run every check in the README and add a regression test for changed behavior. Packaging changes also require sidecar verification and package smoke coverage on each supported target.
+Before proposing a merge, run every check in the README and add a regression test for changed behavior. Packaging changes also require sidecar verification and package smoke coverage on each supported target. Wait for GitHub checks with `node scripts/ci-wait.mjs <pull request, commit or tag>...` instead of writing a polling loop.
 
 Keep the versions in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json` aligned. A release is complete only after the pull request is merged, the tag points to `main`, the release workflow succeeds, the release is stable rather than a prerelease, and its public installers, checksums, and provenance are present.
 
