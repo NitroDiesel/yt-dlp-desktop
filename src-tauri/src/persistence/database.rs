@@ -230,10 +230,12 @@ impl Database {
         Ok(job_from_row(&row)?.diagnostics)
     }
 
+    #[cfg(test)]
     pub async fn queue(&self) -> AppResult<Vec<DownloadJob>> {
         self.load_jobs(QUEUE).await
     }
 
+    #[cfg(test)]
     pub async fn history(&self) -> AppResult<Vec<DownloadJob>> {
         self.load_jobs(HISTORY).await
     }
@@ -258,6 +260,7 @@ impl Database {
         .await?)
     }
 
+    #[cfg(test)]
     async fn load_jobs(&self, sql: &'static str) -> AppResult<Vec<DownloadJob>> {
         let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
         Ok(readable_jobs(&rows))
