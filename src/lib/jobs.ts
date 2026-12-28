@@ -107,6 +107,10 @@ export function visibleDownloads(
   history: DownloadJob[],
   filter: DownloadFilter,
 ): DownloadJob[] {
+  // History only records terminal jobs. Progress ticks in Downloading
+  // need the live queue in its existing order, without a history sort.
+  if (filter === "downloading")
+    return queue.filter((job) => filterFor(job.status) === "downloading");
   const all = mergeDownloads(queue, history);
   return filter === "all" ? all : all.filter((job) => filterFor(job.status) === filter);
 }

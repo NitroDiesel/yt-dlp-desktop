@@ -103,6 +103,32 @@ describe("Selecting downloads in the list", () => {
     );
   });
 
+  it("keeps queue order and updates both counts when a picked download finishes", () => {
+    useAppStore.setState({
+      filter: "downloading",
+      queue: [
+        download("z", "queued", 1),
+        download("live", "downloading", 2),
+        download("a", "completed", 1),
+      ],
+      picked: ["live", "a"],
+    });
+    render(
+      <AppShell>
+        <QueueView />
+      </AppShell>,
+    );
+    const list = screen.getByRole("list", { name: "Downloading" });
+    expect(list).toHaveTextContent(/Video z.*Video live/);
+    expect(screen.getByRole("toolbar")).toHaveTextContent("1 selected");
+
+    act(() => useAppStore.getState().updateJob(download("live", "completed", 3)));
+    expect(screen.queryByRole("toolbar")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Completed, 2" })).toBeVisible();
+    expect(screen.getByText("Completed 2")).toBeVisible();
+    expect(list).not.toHaveTextContent("Video live");
+  });
+
   it("adds rows with Ctrl-click", async () => {
     const user = userEvent.setup();
     render(<QueueView />);
