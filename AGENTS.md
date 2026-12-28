@@ -33,7 +33,7 @@ A fresh installation must be ready to use. yt-dlp, Deno, FFmpeg, and FFprobe shi
 
 ## Build and CI cost
 
-A debug build folder takes about 3 GB and grows with stale files, and every push to a pull request runs four native jobs. macOS runners are often in short supply.
+A debug build folder takes about 3 GB and grows with stale files. A push to a pull request builds the app on GitHub again unless the whole pull request touches only the frontend or documentation, and macOS runners are often in short supply.
 
 - Reuse one Cargo target folder across worktrees and sessions. If the drive is short on space, set `CARGO_TARGET_DIR` to a folder on another drive and delete it when the work is done. Don't put it in the system temp folder, where cleanup can delete files during a build. Leave incremental builds on: `CARGO_INCREMENTAL=0` makes every rebuild two to three times slower.
 - While editing, run only the tests for what you changed: `pnpm exec vitest run <file>` or `cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib <name>`. Run every README check once, before opening the pull request.
