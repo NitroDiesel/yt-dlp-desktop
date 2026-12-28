@@ -1,3 +1,4 @@
+// CI timing trial.
 mod application;
 mod commands;
 pub mod domain;
