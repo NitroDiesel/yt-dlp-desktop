@@ -31,6 +31,12 @@ Application service ───── Queue scheduler
 - `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI.
 - `commands`: the only Tauri command surface exposed to the frontend.
 
+## Single instance
+
+Launching the app again focuses the open window, because a second copy would claim the same queued downloads. On Linux the lock is a name on the D-Bus session bus. Without a session bus, or with one at a `unixexec:` address, the app still starts but can't find another copy.
+
+The plugin comes from a pinned commit of tauri-apps/plugins-workspace#3759, not yet merged, because its 2.5.5 release uses a zbus version with RUSTSEC-2026-0724. Return to the published plugin once a release uses zbus 6.9 or later: remove `[patch.crates-io]` from `src-tauri/Cargo.toml`.
+
 ## Process lifecycle
 
 1. The UI asks Rust to probe a URL. Rust validates the input and invokes the selected yt-dlp executable directly, never through a shell.
