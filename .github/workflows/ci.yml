@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # Run this on a branch to include the Mac builds before merging.
+  workflow_dispatch:
 
 # Supersede older revisions of a PR. Every main commit keeps its own release checks.
 concurrency:
@@ -105,23 +107,43 @@ jobs:
     steps:
       - run: echo "Only frontend or documentation files changed. The native build is unaffected."
 
+  # GitHub's Mac runners can take over ten minutes to start. Pull requests report
+  # the two required Mac checks without a build, main builds and tests both, and
+  # the Release workflow refuses a commit whose CI on main didn't pass.
+  mac-after-merge:
+    name: ${{ matrix.check }}
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.native != 'false' }}
+    strategy:
+      matrix:
+        check:
+          - native (macos-15-intel, x86_64-apple-darwin)
+          - native (macos-15, aarch64-apple-darwin)
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: |
+          echo "::notice::Not built on a Mac yet. CI builds and tests this on main after the merge."
+          echo "Not built on a Mac yet. CI builds and tests this on main after the merge." >> "$GITHUB_STEP_SUMMARY"
+
   native:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.native != 'false' }}
+    name: native (${{ matrix.platform.os }}, ${{ matrix.platform.target }})
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-15
-            target: aarch64-apple-darwin
-    runs-on: ${{ matrix.os }}
+        platform:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+          - { os: macos-15, target: aarch64-apple-darwin }
+        # Leaves the two Mac entries out of pull requests.
+        exclude:
+          - platform: { os: "${{ github.event_name == 'pull_request' && 'macos-15-intel' || 'none' }}", target: x86_64-apple-darwin }
+          - platform: { os: "${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}", target: aarch64-apple-darwin }
+    runs-on: ${{ matrix.platform.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Linux prerequisites
@@ -139,32 +161,32 @@ jobs:
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c
         with:
           toolchain: 1.94.0
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.platform.target }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
-          key: ${{ matrix.target }}
+          key: ${{ matrix.platform.target }}
           # PR caches are confined to their merge ref and compete with main.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Prepare Windows sidecars
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/prepare-sidecars.ps1 -Target '${{ matrix.target }}'
+        run: ./scripts/prepare-sidecars.ps1 -Target '${{ matrix.platform.target }}'
       - name: Prepare Unix sidecars
         if: runner.os != 'Windows'
-        run: ./scripts/prepare-sidecars.sh '${{ matrix.target }}'
+        run: ./scripts/prepare-sidecars.sh '${{ matrix.platform.target }}'
       - name: Verify Windows sidecars
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/verify-sidecars.ps1 -Target '${{ matrix.target }}'
+        run: ./scripts/verify-sidecars.ps1 -Target '${{ matrix.platform.target }}'
       - name: Verify Unix sidecars
         if: runner.os != 'Windows'
-        run: bash ./scripts/verify-sidecars.sh '${{ matrix.target }}'
+        run: bash ./scripts/verify-sidecars.sh '${{ matrix.platform.target }}'
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
-      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features -- -D warnings
-      - run: cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --target '${{ matrix.platform.target }}' --all-targets --all-features -- -D warnings
+      - run: cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.platform.target }}' --all-targets --all-features
       # The single-instance lock is a name on the D-Bus session bus, so this test gets its own bus.
       - name: Test single instance on Linux
         if: runner.os == 'Linux'
-        run: dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-features --test single_instance -- --ignored
+        run: dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.platform.target }}' --all-features --test single_instance -- --ignored
