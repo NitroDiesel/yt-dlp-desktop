@@ -75,6 +75,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ffmpeg-source-materials
+          compression-level: 0
           path: yt-dlp-desktop-ffmpeg-source-materials.tar.zst
           if-no-files-found: error
 
@@ -122,10 +123,8 @@ jobs:
         with:
           toolchain: 1.94.0
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          key: release-${{ matrix.target }}
+      # No Rust cache here: signed installers are built from the tag alone, and a
+      # cache saved for one tag could never be used by the next.
       - run: pnpm install --frozen-lockfile
       - name: Prepare Windows sidecars
         if: runner.os == 'Windows'
@@ -187,6 +186,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
+          # The installers and updater archives are already compressed.
+          compression-level: 0
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
