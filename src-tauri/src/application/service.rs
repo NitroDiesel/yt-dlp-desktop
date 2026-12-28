@@ -55,8 +55,6 @@ pub struct AppService {
     /// The running analysis, tagged so a superseded one never clears its successor.
     probe_cancel: Mutex<Option<(u64, CancellationToken)>>,
     probe_generation: AtomicU64,
-    /// Tool version checks spawn processes; they run once and on explicit refresh.
-    dependency_cache: RwLock<Option<Vec<DependencyInfo>>>,
     /// GPU detection runs several test encodes, so it is cached per FFmpeg binary
     /// and started only when something needs the answer.
     hardware_cache: RwLock<Option<HardwareCache>>,
@@ -147,7 +145,6 @@ impl AppService {
             scheduler: Mutex::new(()),
             probe_cancel: Mutex::new(None),
             probe_generation: AtomicU64::new(0),
-            dependency_cache: RwLock::new(None),
             hardware_cache: RwLock::new(None),
             hardware_probe: Mutex::new(()),
             engine_update: Mutex::new(()),
@@ -156,23 +153,15 @@ impl AppService {
         }))
     }
 
-    /// Initial state for the UI. GPU detection is reported as `checking` until
-    /// a client asks for it, so launching the app never waits on test encodes.
+    /// Only persisted state. Even resolving a custom tool path can block on a
+    /// disconnected drive, so the UI requests tool and GPU checks separately.
     pub async fn snapshot(&self) -> AppResult<AppSnapshot> {
         let settings = self.settings.read().await.clone();
-        let dependencies =
-            cached_or_load(&self.dependency_cache, self.inspect_dependencies()).await;
-        let ffmpeg = self.dependencies.resolve_ffmpeg(&settings);
-        let hardware_acceleration = self
-            .cached_hardware(&ffmpeg)
-            .await
-            .unwrap_or_else(HardwareAccelerationInfo::checking);
         Ok(AppSnapshot {
             settings,
-            queue: self.db.queue().await?,
-            history: self.db.history().await?,
-            dependencies,
-            hardware_acceleration,
+            queue: self.db.snapshot_queue().await?,
+            history: self.db.snapshot_history().await?,
+            hardware_acceleration: HardwareAccelerationInfo::checking(),
             queue_paused: self.queue_paused.load(Ordering::SeqCst),
         })
     }
@@ -250,12 +239,14 @@ impl AppService {
         {
             return;
         }
-        let _ = self.update_engine().await;
+        if self.update_engine().await.is_ok() {
+            // The window re-checks its current paths, even if they changed during the update.
+            let _ = self.app.emit("dependencies-changed", ());
+        }
     }
 
-    /// Updates the app's own copy of yt-dlp through yt-dlp's checksum-verified
-    /// updater, then re-checks every tool and tells the UI.
-    pub async fn update_engine(&self) -> AppResult<Vec<DependencyInfo>> {
+    /// Updates the app's own copy of yt-dlp through its checksum-verified updater.
+    pub async fn update_engine(&self) -> AppResult<()> {
         let _updating = self.engine_update.lock().await;
         let settings = self.settings.read().await.clone();
         if settings.yt_dlp_path.is_some() {
@@ -266,9 +257,7 @@ impl AppService {
         self.dependencies
             .update_yt_dlp(settings.proxy.as_deref())
             .await?;
-        let dependencies = self.dependencies().await;
-        let _ = self.app.emit("dependencies-changed", &dependencies);
-        Ok(dependencies)
+        Ok(())
     }
 
     /// Looks for a newer yt-dlp Desktop release, through the configured proxy.
@@ -792,14 +781,8 @@ impl AppService {
         let mut current = self.settings.write().await;
         preserve_pending_folders(&mut settings, &current);
         self.db.save_settings(&settings).await?;
-        let tools_changed = current.yt_dlp_path != settings.yt_dlp_path
-            || current.ffmpeg_path != settings.ffmpeg_path
-            || current.deno_path != settings.deno_path;
         *current = settings.clone();
         drop(current);
-        if tools_changed {
-            self.dependency_cache.write().await.take();
-        }
         self.clone().schedule().await?;
         Ok(settings)
     }
@@ -832,14 +815,7 @@ impl AppService {
         *current = settings.clone();
         Ok(settings)
     }
-    /// Re-checks every tool and refreshes the cached result.
     pub async fn dependencies(&self) -> Vec<DependencyInfo> {
-        let dependencies = self.inspect_dependencies().await;
-        *self.dependency_cache.write().await = Some(dependencies.clone());
-        dependencies
-    }
-
-    async fn inspect_dependencies(&self) -> Vec<DependencyInfo> {
         let settings = self.settings.read().await.clone();
         self.dependencies.inspect_all(&settings).await
     }
@@ -886,22 +862,6 @@ impl AppService {
             let _ = self.app.emit("download-job-changed", job);
         }
     }
-}
-
-/// Returns the cached value, or runs `load` and caches its result. The read
-/// guard is released before the write lock is taken; holding it across the
-/// load (as a `match` scrutinee would) deadlocks the first launch.
-async fn cached_or_load<T: Clone>(
-    cache: &RwLock<Option<T>>,
-    load: impl std::future::Future<Output = T>,
-) -> T {
-    let cached = cache.read().await.clone();
-    if let Some(value) = cached {
-        return value;
-    }
-    let value = load.await;
-    *cache.write().await = Some(value.clone());
-    value
 }
 
 const QUEUE_PAUSED: &str = "queue_paused";
@@ -1177,12 +1137,12 @@ async fn restore_last_download_directory(
 #[cfg(test)]
 mod tests {
     use super::{
-        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, cached_or_load, clean_title,
+        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, clean_title,
         restore_last_download_directory, validate_downloaded_file, validate_settings,
     };
     use crate::domain::{AppSettings, JobStatus};
     use std::{fs, time::Duration};
-    use tokio::{sync::RwLock, time::Instant};
+    use tokio::time::Instant;
 
     #[test]
     fn settings_accept_only_known_accent_colors() {
@@ -1196,20 +1156,6 @@ mod tests {
         }
         settings.accent = "#ff00ff".into();
         assert!(validate_settings(&settings).is_err());
-    }
-
-    #[tokio::test]
-    async fn an_empty_cache_is_filled_without_deadlocking() {
-        let cache = RwLock::new(None);
-        let first =
-            tokio::time::timeout(Duration::from_secs(5), cached_or_load(&cache, async { 7 }))
-                .await
-                .expect("filling an empty cache must not wait on its own read lock");
-        assert_eq!(first, 7);
-        assert_eq!(*cache.read().await, Some(7));
-
-        let second = cached_or_load(&cache, async { unreachable!("cached value is reused") }).await;
-        assert_eq!(second, 7);
     }
 
     #[test]

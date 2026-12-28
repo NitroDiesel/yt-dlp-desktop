@@ -442,22 +442,28 @@ export function SettingsView() {
   }
 
   async function updateNow() {
-    const versionOf = () =>
-      useAppStore
-        .getState()
-        .dependencies.find((dependency) => dependency.kind === "yt_dlp")
+    // The update changes only the app's own copy, so a custom tool's version says nothing.
+    const versionOf = (tools?: DependencyInfo[]) =>
+      tools
+        ?.find((tool) => tool.kind === "yt_dlp" && tool.source !== "custom")
         ?.version?.match(/\d[\w.-]*/)?.[0];
-    const before = versionOf();
+    const before = versionOf(useAppStore.getState().dependencies);
     setEngineUpdate({ state: "updating" });
     try {
-      await updateEngine();
-      const after = versionOf();
+      const after = versionOf(await updateEngine());
+      if (!after) {
+        setEngineUpdate({ state: "error", message: "Could not verify the updated version. Check again." });
+        return;
+      }
       setEngineUpdate({
         state: "done",
         message:
-          after && after !== before
-            ? `Updated yt-dlp to ${after}.`
-            : `yt-dlp ${after ?? ""} is the latest version.`.replace("  ", " "),
+          // Unknown while the launch check runs, or if it failed.
+          before === undefined
+            ? `yt-dlp ${after} is ready.`
+            : after !== before
+              ? `Updated yt-dlp to ${after}.`
+              : `yt-dlp ${after} is the latest version.`,
       });
     } catch (error) {
       setEngineUpdate({ state: "error", message: String(error) });
@@ -806,7 +812,11 @@ export function SettingsView() {
           </button>
         }
       >
-        {dependencies.map((dependency) => (
+        {!dependencies && <div className="settings-row" role="status">Checking the download engine…</div>}
+        {dependencies?.length === 0 && (
+          <div className="settings-row" role="alert">Couldn't check the download engine. Try again.</div>
+        )}
+        {dependencies?.map((dependency) => (
           <ToolRow key={dependency.kind} dependency={dependency} />
         ))}
         <div className="settings-row">

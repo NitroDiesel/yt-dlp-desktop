@@ -4,6 +4,7 @@ import type {
   AppSettings,
   AppSnapshot,
   AppUpdateInfo,
+  DependencyInfo,
   DownloadJob,
   DownloadRequest,
   MediaProbe,
@@ -17,6 +18,7 @@ export const appApi = {
   /** `title` is the analyzed title, shown until yt-dlp reports the file name. */
   enqueue: (request: DownloadRequest, startImmediately: boolean, title?: string) =>
     invoke<DownloadJob>("enqueue_download", { request, startImmediately, title }),
+  jobDiagnostics: (jobId: string) => invoke<string[]>("job_diagnostics", { jobId }),
   cancelJob: (jobId: string) => invoke<void>("cancel_job", { jobId }),
   retryJob: (jobId: string) => invoke<DownloadJob>("retry_job", { jobId }),
   removeQueueJob: (jobId: string) =>
@@ -31,10 +33,8 @@ export const appApi = {
     invoke<AppSettings>("save_settings", { settings }),
   rememberDownloadDirectory: (directory: string) =>
     invoke<AppSettings>("remember_download_directory", { directory }),
-  refreshDependencies: () =>
-    invoke<AppSnapshot["dependencies"]>("refresh_dependencies"),
-  /** Updates the app's copy of yt-dlp, then returns every tool re-checked. */
-  updateEngine: () => invoke<AppSnapshot["dependencies"]>("update_engine"),
+  refreshDependencies: () => invoke<DependencyInfo[]>("refresh_dependencies"),
+  updateEngine: () => invoke<void>("update_engine"),
   /** Cached GPU capability; `force` re-runs the test encodes. */
   refreshHardwareAcceleration: (force: boolean) =>
     invoke<AppSnapshot["hardwareAcceleration"]>(
@@ -63,10 +63,6 @@ export const appApi = {
       handler(event.payload),
     ),
   /** Fires after the daily background yt-dlp update. */
-  onDependenciesChanged: (
-    handler: (dependencies: AppSnapshot["dependencies"]) => void,
-  ): Promise<UnlistenFn> =>
-    listen<AppSnapshot["dependencies"]>("dependencies-changed", (event) =>
-      handler(event.payload),
-    ),
+  onDependenciesChanged: (handler: () => void): Promise<UnlistenFn> =>
+    listen<void>("dependencies-changed", handler),
 };
