@@ -123,12 +123,8 @@ jobs:
         with:
           toolchain: 1.94.0
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-          # Match Package smoke on main. Don't write a cache scoped to one tag.
-          key: package-${{ matrix.target }}
-          save-if: 'false'
+      # No Rust cache here: signed installers are built from the tag alone, and a
+      # cache saved for one tag could never be used by the next.
       - run: pnpm install --frozen-lockfile
       - name: Prepare Windows sidecars
         if: runner.os == 'Windows'

@@ -55,7 +55,7 @@ jobs:
         with:
           workspaces: src-tauri
           key: package-${{ matrix.target }}
-          # Release reads these dependency caches. Only main should populate them.
+          # PR caches are confined to their merge ref and compete with main.
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       - name: Prepare Windows sidecars
