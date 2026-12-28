@@ -1,6 +1,21 @@
+// @vitest-environment node
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, DownloadJob, DownloadRequest, MediaProbe } from "../types/contracts";
 import { attempt, readyToAutoUpdate, useAppStore } from "./store";
+
+// The store reads the sidebar preference at import time. Keep these tests
+// independent of the Node version and its optional on-disk Web Storage.
+vi.hoisted(() => {
+  vi.stubGlobal("localStorage", undefined);
+});
+
+it("can toggle the sidebar when browser storage is unavailable", () => {
+  expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+  useAppStore.getState().toggleSidebar();
+  expect(useAppStore.getState().sidebarCollapsed).toBe(true);
+  useAppStore.getState().toggleSidebar();
+});
 
 const api = vi.hoisted(() => ({
   analyze: vi.fn(),
@@ -253,15 +268,6 @@ describe("Selecting several downloads", () => {
     });
   });
 
-  it.each(["toggle", "range", "all"] as const)("closes details so bulk controls stay accessible (%s)", (mode) => {
-    const { selectJob, pickAll } = useAppStore.getState();
-    selectJob("c");
-    if (mode === "all") pickAll();
-    else selectJob("a", mode);
-    expect(picked()).toContain("c");
-    expect(useAppStore.getState().inspector).toBeNull();
-  });
-
   const picked = () => useAppStore.getState().picked;
 
   it("keeps details open when the current filter has nothing to select", () => {
@@ -280,6 +286,7 @@ describe("Selecting several downloads", () => {
 
     selectJob("a", "toggle");
     expect(picked()).toEqual(["c", "a"]);
+    expect(useAppStore.getState().inspector).toBeNull();
     selectJob("c", "toggle");
     expect(picked()).toEqual(["a"]);
   });
@@ -289,14 +296,17 @@ describe("Selecting several downloads", () => {
     selectJob("d");
     selectJob("b", "range");
     expect(picked()).toEqual(["d", "c", "b"]);
+    expect(useAppStore.getState().inspector).toBeNull();
     selectJob("a", "range");
     expect(picked()).toEqual(["d", "c", "b", "a"]);
   });
 
   it("selects only the rows of the current filter, and a plain click or new filter clears it", () => {
     const { pickAll, selectJob, showDownloads } = useAppStore.getState();
+    selectJob("c");
     pickAll();
     expect(picked()).toEqual(["d", "c", "b", "a"]);
+    expect(useAppStore.getState().inspector).toBeNull();
 
     selectJob("b");
     expect(picked()).toEqual([]);

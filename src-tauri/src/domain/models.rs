@@ -744,29 +744,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_download_options_default_gpu_conversion_to_off() {
-        let value = serde_json::json!({
-            "mode": "video",
-            "quality": "best",
-            "audioFormat": "best",
-            "subtitleLanguages": [],
-            "writeSubtitles": false,
-            "writeAutomaticSubtitles": false,
-            "embedSubtitles": false,
-            "embedMetadata": true,
-            "embedThumbnail": false,
-            "playlistItems": null,
-            "customFormat": null,
-            "customArguments": []
-        });
-        let options: DownloadOptions = serde_json::from_value(value).unwrap();
-        assert_eq!(options.audio_quality, AudioQuality::Best);
-        assert!(options.clip.is_none());
-        assert!(options.video_conversion.is_none());
-    }
-
-    #[test]
-    fn old_download_requests_default_playlist_flag_to_false() {
+    fn old_requests_default_to_single_video_without_clipping_or_conversion() {
         let value = serde_json::json!({
             "url": "https://example.com/watch?v=test",
             "destination": "downloads",

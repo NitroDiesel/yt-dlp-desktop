@@ -135,6 +135,7 @@ describe("JobDetails", () => {
     });
     render(<JobDetails jobId="completed-job" />);
 
+    expect(screen.getByText("Needs attention")).toBeVisible();
     expect(screen.getByText("Connection interrupted")).toBeVisible();
     expect(screen.getByText("D:\\Downloads")).toBeVisible();
     await user.click(screen.getByText("Technical details"));

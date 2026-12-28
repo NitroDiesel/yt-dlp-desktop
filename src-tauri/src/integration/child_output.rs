@@ -54,7 +54,8 @@ fn decode(line: &[u8]) -> String {
 
 /// Waits for a pipe reader after its process exited. A surviving descendant can
 /// hold the pipe open forever, so the wait is bounded: the rest of the process
-/// tree is killed, and a reader that still cannot finish is dropped.
+/// tree is killed, and a reader that still cannot finish is dropped. Drain both
+/// pipes of a process together, or a surviving descendant costs the waits twice.
 pub(crate) async fn drain<T>(pid: u32, mut reader: JoinHandle<T>) -> Option<T> {
     if let Ok(result) = timeout(DRAIN_TIMEOUT, &mut reader).await {
         return result.ok();
