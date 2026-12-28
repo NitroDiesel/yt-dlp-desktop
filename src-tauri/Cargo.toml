@@ -55,6 +55,9 @@ windows-sys = { version = "0.61.0", features = ["Win32_Foundation", "Win32_Secur
 [dev-dependencies]
 tempfile = "3.22.0"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tauri = { version = "2.13.0", features = ["test"] }
+
 # Dependencies build without debug info, so debug builds and the target
 # folder stay much smaller. The app's own crate keeps full debug info.
 [profile.dev.package."*"]
@@ -66,3 +69,9 @@ debug = false
 codegen-units = 1
 lto = true
 strip = true
+
+# Until a tauri-plugin-single-instance release uses zbus 6.9 or later, which
+# fixes RUSTSEC-2026-0724: https://github.com/tauri-apps/plugins-workspace/pull/3759
+# Remove this section once that release is out.
+[patch.crates-io]
+tauri-plugin-single-instance = { git = "https://github.com/tauri-apps/plugins-workspace", rev = "f88a7fdae2e6467803a5ac7fd5cc58f066b4eb58" }

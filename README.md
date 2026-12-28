@@ -95,6 +95,12 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets --all-features
 ```
 
+On Linux, also check that a second launch reaches the running app. The command starts a private D-Bus session bus (`dbus-run-session` is in the `dbus` package on Debian and Ubuntu):
+
+```text
+dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --all-features --test single_instance -- --ignored
+```
+
 The screenshots in `docs/media` come from the development-only visual preview (`?visual-preview&showcase`, synthetic data). To refresh them after a UI change, run `pnpm dev`, then `CHROME=<path to Chrome or chrome-headless-shell> node scripts/capture-readme-screenshots.mjs`.
 
 ## Design and implementation
