@@ -72,12 +72,11 @@ pub async fn reorder_job(
     service: State<'_, Arc<AppService>>,
     job_id: String,
     direction: String,
-) -> AppResult<Vec<DownloadJob>> {
+) -> AppResult<Vec<String>> {
     if !matches!(direction.as_str(), "up" | "down") {
         return Err(AppError::Validation("Invalid queue direction".into()));
     }
-    service.db.reorder(&job_id, &direction).await?;
-    service.db.queue().await
+    service.db.reorder(&job_id, &direction).await
 }
 #[tauri::command]
 pub async fn set_queue_paused(service: State<'_, Arc<AppService>>, paused: bool) -> AppResult<()> {
@@ -108,7 +107,7 @@ pub async fn refresh_dependencies(
     Ok(service.dependencies().await)
 }
 #[tauri::command]
-pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<Vec<DependencyInfo>> {
+pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.update_engine().await
 }
 #[tauri::command]
@@ -127,6 +126,13 @@ pub async fn check_app_update(
 #[tauri::command]
 pub async fn install_app_update(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.inner().install_app_update().await
+}
+#[tauri::command]
+pub async fn job_diagnostics(
+    service: State<'_, Arc<AppService>>,
+    job_id: uuid::Uuid,
+) -> AppResult<Vec<String>> {
+    service.db.job_diagnostics(job_id).await
 }
 #[tauri::command]
 pub async fn remove_history_entry(

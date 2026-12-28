@@ -3,21 +3,33 @@ use std::{
     path::PathBuf,
     process::{Command, exit},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PREFIX: &str = "__YTDLP_GUI__";
 
 fn main() {
     let args = std::env::args().collect::<Vec<_>>();
+    if let Some(call) = args
+        .iter()
+        .find(|argument| ["--version", "--update"].contains(&argument.as_str()))
+    {
+        return answer_engine_check(call);
+    }
     let scenario = args.last().map(String::as_str).unwrap_or_default();
     if scenario.contains("cancel") {
-        loop {
-            thread::sleep(Duration::from_millis(100));
-        }
+        println!("waiting for cancellation");
+        thread::sleep(Duration::from_secs(15));
+        return;
     }
-    if scenario.contains("hold-pipes") {
-        thread::sleep(Duration::from_secs(14));
+    if scenario == "hold-pipes" {
+        // The test drops its temporary folder once the runner returns. Keep
+        // both pipes open past its deadline even if the runner never returns.
+        let output = PathBuf::from(&args[1]);
+        let started = Instant::now();
+        while output.exists() && started.elapsed() < Duration::from_secs(14) {
+            thread::sleep(Duration::from_millis(20));
+        }
         return;
     }
     if scenario.contains("failure") {
@@ -66,6 +78,7 @@ fn main() {
         // The child inherits stdout and stderr and outlives this process.
         #[allow(clippy::zombie_processes)]
         Command::new(std::env::current_exe().unwrap())
+            .arg(output)
             .arg("hold-pipes")
             .spawn()
             .unwrap();
@@ -73,4 +86,25 @@ fn main() {
     if scenario.contains("limit") {
         exit(101);
     }
+}
+
+/// Logs when the call starts and ends, in the folder above the engine's own, so
+/// a test can see which copy ran, in what order, and whether two overlapped.
+fn answer_engine_check(call: &str) {
+    let engine = std::env::current_exe().unwrap();
+    let folder = engine.parent().unwrap();
+    let name = folder.file_name().unwrap().to_string_lossy();
+    let log = |event: &str| {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(folder.with_file_name("calls.txt"))
+            .unwrap();
+        file.write_all(format!("{name} {call} {event}\n").as_bytes())
+            .unwrap();
+    };
+    log("start");
+    thread::sleep(Duration::from_millis(200));
+    println!("2026.01.01");
+    log("end");
 }

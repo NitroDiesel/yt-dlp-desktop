@@ -198,6 +198,58 @@ describe("Removing several downloads", () => {
     expect(useAppStore.getState().removing).toBeUndefined();
   });
 
+  it("does bounded work per row when opening and confirming a large selection", async () => {
+    // Count ID reads instead of timing the test. A scan per selection grows quadratically.
+    const ids = Array.from({ length: 500 }, (_, i) => String(i));
+    let reads = 0;
+    const entry = (id: string) => ({
+      ...finished,
+      outputPath: `/downloads/${id}.mp4`,
+      get id() {
+        reads++;
+        return id;
+      },
+    });
+    useAppStore.setState({ queue: ids.map(entry), history: ids.map(entry).reverse(), picked: ids });
+    openRemove(ids);
+    expect(screen.getByRole("checkbox", { name: /Also delete 500 files/ })).toBeVisible();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Remove" }));
+
+    expect(mocks.removeQueueJob).toHaveBeenCalledTimes(ids.length);
+    expect(mocks.removeHistory).toHaveBeenCalledTimes(ids.length);
+    expect(useAppStore.getState()).toMatchObject({ queue: [], history: [], picked: [] });
+    expect(reads).toBeLessThan(100 * ids.length);
+  });
+
+  it("blocks only the failed file group and retries in selection order", async () => {
+    const copy = { ...finished, id: "copy" };
+    const active = { ...running, id: "second" };
+    const ids = ["copy", "failed", "finished", "missing", "second"];
+    useAppStore.setState({
+      queue: [finished, active, copy],
+      history: [finished, second, copy, failed],
+      picked: ids,
+    });
+    mocks.removeQueueJob.mockRejectedValueOnce("Download just started");
+    openRemove(ids);
+    expect(screen.getByText(/1 active download stays/)).toBeVisible();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("checkbox", { name: /Also delete 1 file/ }));
+    await user.click(screen.getByRole("button", { name: "Remove and delete 1 file" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("2 downloads couldn't be removed");
+    expect(mocks.removeQueueJob.mock.calls).toEqual([["copy"]]);
+    expect(mocks.removeHistory.mock.calls).toEqual([["failed"]]);
+    expect(mocks.trashJobOutput).not.toHaveBeenCalled();
+    expect(useAppStore.getState().removing?.jobIds).toEqual(["copy", "finished"]);
+    expect(useAppStore.getState().history).toEqual([finished, second, copy]);
+
+    await act(() => useAppStore.getState().removeJobs(["copy", "finished"], true));
+    expect(mocks.trashJobOutput.mock.calls).toEqual([["finished"]]);
+    expect(mocks.removeHistory.mock.calls).toEqual([["failed"], ["copy"], ["finished"]]);
+    expect(useAppStore.getState()).toMatchObject({ queue: [active], history: [second] });
+  });
+
   it("moves only finished single files to the trash", async () => {
     const user = userEvent.setup();
     openRemove(["finished", "second", "failed", "playlist"]);

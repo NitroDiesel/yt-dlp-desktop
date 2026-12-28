@@ -12,8 +12,9 @@ use std::{
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
     domain::{AppSettings, DownloadOptions, DownloadRequest, MediaMode},
-    integration::yt_dlp::{
-        DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download,
+    integration::{
+        dependencies::DependencyManager,
+        yt_dlp::{DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download},
     },
 };
 fn fake_engine() -> PathBuf {
@@ -53,11 +54,14 @@ async fn streams_progress_and_final_output_from_controlled_engine() {
 async fn cancellation_stops_a_controlled_engine() {
     let token = CancellationToken::new();
     let cancel = token.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let ready = tokio::spawn(async move {
+        assert!(matches!(
+            receiver.recv().await,
+            Some(RunnerEvent::Diagnostic(line)) if line == "waiting for cancellation"
+        ));
         cancel.cancel();
     });
-    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let outcome = tokio::time::timeout(
         Duration::from_secs(6),
         run_download(
@@ -70,6 +74,7 @@ async fn cancellation_stops_a_controlled_engine() {
     .await
     .expect("cancellation timed out")
     .unwrap();
+    ready.await.unwrap();
     assert!(outcome.cancelled);
 }
 
@@ -85,11 +90,9 @@ async fn classifies_and_redacts_controlled_failures() {
     .await
     .unwrap();
     assert_eq!(outcome.error.as_deref(), Some("rate_limited"));
-    assert!(
-        outcome
-            .diagnostics
-            .iter()
-            .all(|line| !line.contains("private-value"))
+    assert_eq!(
+        outcome.diagnostics,
+        ["ERROR: HTTP Error 429: Too Many Requests token=[redacted]"]
     );
 }
 
@@ -202,12 +205,21 @@ async fn invalid_utf8_does_not_stop_the_readers() {
 
 #[tokio::test]
 async fn a_surviving_grandchild_does_not_block_completion() {
-    let args = vec![OsString::from("https://example.test/lingering")];
-    let (outcome, _) = tokio::time::timeout(Duration::from_secs(10), run(&fake_engine(), args))
+    let folder = tempfile::tempdir().unwrap();
+    let args = vec![
+        OsString::from("-P"),
+        folder.path().into(),
+        OsString::from("https://example.test/lingering"),
+    ];
+    // Waiting for one pipe takes up to 4 seconds; both must be waited for at once.
+    let (outcome, _) = tokio::time::timeout(Duration::from_secs(7), run(&fake_engine(), args))
         .await
         .expect("the runner waited for the grandchild");
     assert!(outcome.error.is_none());
-    assert_eq!(outcome.output_path.as_deref(), Some("fixture.webm"));
+    let output = folder.path().join("fixture.webm");
+    assert_eq!(outcome.output_path.as_deref(), output.to_str());
+    // Release the grandchild before Tokio waits for pending pipe reads at shutdown.
+    folder.close().unwrap();
 }
 
 /// The bundled yt-dlp, when the sidecars have been prepared (always in CI).
@@ -222,6 +234,35 @@ fn bundled_engine() -> Option<PathBuf> {
                     name.starts_with("yt-dlp-") && name.contains(std::env::consts::ARCH)
                 })
         })
+}
+
+/// Each start of the real engine takes over a second on Windows. The checks must
+/// not overlap either: the updated copy is only replaced after its own check.
+#[tokio::test]
+async fn an_engine_update_starts_the_engine_three_times_one_after_another() {
+    // A hard link has to stay on the same drive as the fake engine.
+    let root = tempfile::tempdir_in(fake_engine().parent().unwrap()).unwrap();
+    let name = format!("yt-dlp{}", std::env::consts::EXE_SUFFIX);
+    for folder in ["bundled", "engine"] {
+        std::fs::create_dir(root.path().join(folder)).unwrap();
+        std::fs::hard_link(fake_engine(), root.path().join(folder).join(&name)).unwrap();
+    }
+    DependencyManager::new(root.path().join("bundled"), root.path().join("engine"))
+        .update_yt_dlp(None)
+        .await
+        .unwrap();
+    let calls = std::fs::read_to_string(root.path().join("calls.txt")).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "bundled --version start",
+            "bundled --version end",
+            "engine --version start",
+            "engine --version end",
+            "engine --update start",
+            "engine --update end",
+        ]
+    );
 }
 
 /// Serves the same small "video" for every request on this computer.

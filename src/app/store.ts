@@ -8,9 +8,9 @@ import {
   isRunning,
   isVideoInPlaylist,
   jobTitle,
+  removalSelection,
   removableFiles,
   visibleDownloads,
-  visiblePicks,
   type DownloadFilter,
 } from "../lib/jobs";
 import type {
@@ -81,7 +81,8 @@ interface AppState {
   initialized: boolean;
   fatalError?: string;
   settings?: AppSettings;
-  dependencies: DependencyInfo[];
+  /** Undefined while checking, empty if the command itself failed. */
+  dependencies?: DependencyInfo[];
   hardwareAcceleration?: HardwareAccelerationInfo;
   queue: DownloadJob[];
   history: DownloadJob[];
@@ -138,9 +139,11 @@ interface AppState {
   reorder: (jobId: string, direction: "up" | "down") => Promise<void>;
   setPaused: (paused: boolean) => Promise<void>;
   saveSettings: (settings: AppSettings) => Promise<void>;
-  updateEngine: () => Promise<void>;
+  /** Returns the check made after the update, even if a newer one overtook it. */
+  updateEngine: () => Promise<DependencyInfo[]>;
   rememberDownloadDirectory: (directory: string) => Promise<void>;
   ensureHardwareAcceleration: () => void;
+  checkDependencies: () => Promise<DependencyInfo[]>;
   refreshEngineStatus: () => Promise<void>;
 }
 
@@ -173,6 +176,19 @@ function placeJob(queue: DownloadJob[], job: DownloadJob, first: boolean): Downl
   return first ? [newest, ...others] : [...others, newest];
 }
 
+/** Refill only the slots shared by the reply and the current queue. A job
+ * may have started, disappeared or arrived while the move was in flight. */
+function applyQueueOrder(queue: DownloadJob[], ids: string[]): DownloadJob[] {
+  const waiting = new Map<string, DownloadJob | undefined>();
+  for (const id of ids) waiting.set(id, undefined);
+  for (const job of queue) {
+    if (waiting.has(job.id)) waiting.set(job.id, job);
+  }
+  const ordered = [...waiting.values()].filter((job) => job !== undefined);
+  let next = 0;
+  return queue.map((job) => (waiting.has(job.id) ? ordered[next++] : job));
+}
+
 /** Runs a download action and shows why it failed above the status bar. */
 export async function attempt(failure: string, action: () => Promise<unknown>): Promise<void> {
   useAppStore.setState({ actionError: undefined });
@@ -183,7 +199,28 @@ export async function attempt(failure: string, action: () => Promise<unknown>): 
   }
 }
 
-let hardwareRequest: Promise<void> | undefined;
+let initializing = false;
+let dependencyRevision = 0;
+let hardwareRequest: Promise<HardwareAccelerationInfo> | undefined;
+
+/** A probe of the previous FFmpeg must not replace the new path's capabilities. */
+async function checkHardware(force: boolean) {
+  const request = appApi.refreshHardwareAcceleration(force);
+  hardwareRequest = request;
+  try {
+    const hardwareAcceleration = await request;
+    if (hardwareRequest === request) useAppStore.setState({ hardwareAcceleration });
+  } finally {
+    if (hardwareRequest === request) hardwareRequest = undefined;
+  }
+}
+
+export function engineReady(dependencies?: DependencyInfo[]): boolean | undefined {
+  return dependencies?.some((tool) => tool.kind === "yt_dlp" && tool.status === "available");
+}
+
+// Each move depends on the previous swap. Send them in click order.
+let pendingMove = Promise.resolve();
 
 /** A cancel still on its way, so it can't stop the analysis started after it. */
 let probeCancel: Promise<void> | undefined;
@@ -231,7 +268,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   draftUrl: "",
   wholePlaylist: false,
   initialized: false,
-  dependencies: [],
   queue: [],
   history: [],
   queuePaused: false,
@@ -307,13 +343,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ inspector: { kind: "job", id: jobId }, picked: [], pickAnchor: jobId });
       return;
     }
-    const { queue, history, filter, inspector, pickAnchor } = get();
-    const picked = visiblePicks(get());
+    const { queue, history, filter, inspector, pickAnchor, picked } = get();
     const order = visibleDownloads(queue, history, filter).map((job) => job.id);
     // Picking more rows starts from the row already open in Download details.
     const open = inspector?.kind === "job" && order.includes(inspector.id) ? inspector.id : undefined;
-    const current = new Set(picked.length > 0 ? picked : open ? [open] : []);
     if (mode === "toggle") {
+      const current = new Set(picked);
+      if (open && !order.some((id) => current.has(id))) current.add(open);
       if (current.has(jobId)) current.delete(jobId);
       else current.add(jobId);
       set({ inspector: null, picked: order.filter((id) => current.has(id)), pickAnchor: jobId });
@@ -356,14 +392,38 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   setWholePlaylist: (wholePlaylist) => set({ wholePlaylist }),
   updateEngine: async () => {
-    set({ dependencies: await appApi.updateEngine() });
+    await appApi.updateEngine();
+    return get().checkDependencies();
+  },
+  checkDependencies: async () => {
+    // The daily update, Check again or a new path can overtake the startup scan.
+    const revision = ++dependencyRevision;
+    const dependencies = await appApi.refreshDependencies().catch(() => []);
+    if (revision === dependencyRevision) set({ dependencies });
+    return dependencies;
   },
   initialize: async () => {
+    if (initializing || (get().initialized && !get().fatalError)) return;
+    initializing = true;
+    const listeners: Array<() => void> = [];
     try {
+      // The scheduler is already running. Preserve events during the snapshot
+      // without letting the snapshot overwrite newer progress or completion.
+      const changes = new Map<string, DownloadJob>();
+      let loading = true;
+      listeners.push(await appApi.onJobChanged((job) => {
+        if (loading) changes.set(job.id, job);
+        else get().updateJob(job);
+      }));
+      listeners.push(await appApi.onDependenciesChanged(() => {
+        if (!loading) void get().checkDependencies();
+      }));
       const snapshot: AppSnapshot = await appApi.initialize();
-      set({ ...snapshot, initialized: true, fatalError: undefined });
-      await appApi.onJobChanged((job) => get().updateJob(job));
-      await appApi.onDependenciesChanged((dependencies) => set({ dependencies }));
+      loading = false;
+      set({ ...snapshot, initialized: true, fatalError: undefined, dependencies: undefined });
+      for (const job of changes.values()) get().updateJob(job);
+      changes.clear();
+      void get().checkDependencies();
       if (!appUpdateTimer) {
         await appApi.onAppUpdateProgress(({ downloaded, total }) =>
           set((state) => ({
@@ -380,10 +440,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       }
     } catch (error) {
+      for (const unlisten of listeners) unlisten();
       set({ initialized: true, fatalError: String(error) });
+    } finally {
+      initializing = false;
     }
   },
   analyze: async (url, noPlaylist = false) => {
+    // Don't wait for a running check. Rust reports a missing yt-dlp itself.
+    if (engineReady(get().dependencies) === false) return;
     const revision = get().analysisRevision + 1;
     set({
       isAnalyzing: true,
@@ -449,9 +514,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   requestRemove: (jobIds) => {
     const { queue, history } = get();
-    const jobs = (Array.isArray(jobIds) ? jobIds : [jobIds])
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs } = removalSelection(queue, history, Array.isArray(jobIds) ? jobIds : [jobIds]);
     const removable = jobs.filter((job) => !isRunning(job.status));
     if (removable.length === 0) return;
     const ids = removable.map((job) => job.id);
@@ -462,25 +525,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   cancelRemove: () => set({ removing: undefined }),
   removeJobs: async (jobIds, deleteFiles = false) => {
     const { queue, history } = get();
-    const jobs = jobIds
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs, queued, recorded } = removalSelection(queue, history, jobIds);
     const leaving = jobs.filter((job) => !isRunning(job.status));
     const started = jobs.filter((job) => isRunning(job.status));
 
     const removeEntry = async (jobId: string) => {
       // The queue refuses a download that has just started, so it goes first.
-      if (queue.some((item) => item.id === jobId)) await appApi.removeQueueJob(jobId);
-      if (history.some((item) => item.id === jobId)) await appApi.removeHistory(jobId);
+      if (queued.has(jobId)) await appApi.removeQueueJob(jobId);
+      if (recorded.has(jobId)) await appApi.removeHistory(jobId);
     };
-    const failures: Array<{ id: string; reason: unknown }> = [];
+    const failures = new Map<string, unknown>();
     const removed = new Set<string>();
     const settle = async (jobId: string, work: () => Promise<void>) => {
       try {
         await work();
         removed.add(jobId);
       } catch (reason) {
-        failures.push({ id: jobId, reason });
+        failures.set(jobId, reason);
       }
     };
 
@@ -498,22 +559,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           sharing.slice(0, -1).map((jobId) => settle(jobId, () => removeEntry(jobId))),
         );
         await settle(last, async () => {
-          const blocked = failures.find((failure) => sharing.includes(failure.id));
-          if (blocked) throw blocked.reason;
+          const blocked = sharing.find((id) => failures.has(id));
+          if (blocked !== undefined) throw failures.get(blocked);
           await appApi.trashJobOutput(last);
           await removeEntry(last);
         });
       }),
     ]);
 
-    const failed = failures.map((failure) => failure.id);
     set((state) => ({
       queue: state.queue.filter((job) => !removed.has(job.id)),
       history: state.history.filter((job) => !removed.has(job.id)),
       picked: state.picked.filter((id) => !removed.has(id)),
       removing:
-        state.removing && failures.length > 0
-          ? { jobIds: jobIds.filter((id) => failed.includes(id)), skipped: 0 }
+        state.removing && failures.size > 0
+          ? { jobIds: jobIds.filter((id) => failures.has(id)), skipped: 0 }
           : undefined,
       actionError:
         started.length === 0
@@ -526,9 +586,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? null
           : state.inspector,
     }));
-    if (failures.length === 1) throw failures[0].reason;
-    if (failures.length > 1)
-      throw `${failures.length} downloads couldn't be removed, so they stay in the list. ${String(failures[0].reason)}`;
+    const firstFailure = failures.values().next().value;
+    if (failures.size === 1) throw firstFailure;
+    if (failures.size > 1)
+      throw `${failures.size} downloads couldn't be removed, so they stay in the list. ${String(firstFailure)}`;
   },
   clearCompleted: async () => {
     await appApi.clearCompleted();
@@ -542,20 +603,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           : state.inspector,
     }));
   },
-  reorder: async (jobId, direction) => {
-    const reordered = await appApi.reorderJob(jobId, direction);
-    // Take the order from the backend but keep the copies events have brought here,
-    // which are at least as new, and jobs added since.
-    set(({ queue }) => {
-      const known = new Map(queue.map((job) => [job.id, job]));
-      const listed = new Set(reordered.map((job) => job.id));
-      return {
-        queue: [
-          ...reordered.map((job) => known.get(job.id) ?? job),
-          ...queue.filter((job) => !listed.has(job.id)),
-        ],
-      };
+  reorder: (jobId, direction) => {
+    const move = pendingMove.then(async () => {
+      const ids = await appApi.reorderJob(jobId, direction);
+      set(({ queue }) => ({ queue: applyQueueOrder(queue, ids) }));
     });
+    pendingMove = move.catch(() => undefined);
+    return move;
   },
   setPaused: async (paused) => {
     await appApi.setQueuePaused(paused);
@@ -570,7 +624,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       previous?.ffmpegPath !== saved.ffmpegPath ||
       previous?.denoPath !== saved.denoPath
     ) {
-      set({ dependencies: await appApi.refreshDependencies() });
+      set({ dependencies: undefined });
+      void get().checkDependencies();
       if (previous?.ffmpegPath !== saved.ffmpegPath) {
         set({
           hardwareAcceleration: {
@@ -579,7 +634,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             message: "Checking the installed GPU and driver for NVENC or AMF…",
           },
         });
-        get().ensureHardwareAcceleration();
+        void checkHardware(false).catch(() => undefined);
       }
     }
   },
@@ -590,19 +645,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   ensureHardwareAcceleration: () => {
     if (get().hardwareAcceleration?.status !== "checking" || hardwareRequest)
       return;
-    hardwareRequest = appApi
-      .refreshHardwareAcceleration(false)
-      .then((hardwareAcceleration) => set({ hardwareAcceleration }))
-      .catch(() => undefined)
-      .finally(() => {
-        hardwareRequest = undefined;
-      });
+    void checkHardware(false).catch(() => undefined);
   },
   refreshEngineStatus: async () => {
-    const [dependencies, hardwareAcceleration] = await Promise.all([
-      appApi.refreshDependencies(),
-      appApi.refreshHardwareAcceleration(true),
-    ]);
-    set({ dependencies, hardwareAcceleration });
+    await Promise.all([get().checkDependencies(), checkHardware(true)]);
   },
 }));

@@ -73,7 +73,7 @@ Everything needed for downloading is included. Custom tool paths in **Settings â
 Prerequisites for contributors:
 
 - Rust stable
-- Node.js 22.13 or newer and pnpm 11
+- Node.js 22.22.2 or newer (24.15 or newer on Node 24) and pnpm 11
 - The [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ```powershell
@@ -84,7 +84,16 @@ pnpm tauri dev
 
 On macOS or Linux, run `./scripts/prepare-sidecars.sh` instead. Sidecar preparation downloads immutable official release assets and refuses to continue if a SHA-256 checksum differs from `packaging/components.json`.
 
-Useful checks:
+While editing, run only the tests for what you changed. They take a few seconds instead of most of a minute:
+
+```text
+pnpm exec vitest run <part of a test file name>
+cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib <module or test name>
+```
+
+Leave Cargo's incremental builds on and keep one build folder. `CARGO_INCREMENTAL=0` makes every rebuild two to three times slower, and a new `CARGO_TARGET_DIR` starts with a full build of all dependencies.
+
+Useful checks, all required before a pull request:
 
 ```text
 pnpm lint
@@ -94,6 +103,14 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --all-features -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --all-targets --all-features
 ```
+
+On Linux, also check that a second launch reaches the running app. The command starts a private D-Bus session bus (`dbus-run-session` is in the `dbus` package on Debian and Ubuntu):
+
+```text
+dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --all-features --test single_instance -- --ignored
+```
+
+After opening a pull request, `node scripts/ci-wait.mjs <number>` waits for its checks. Add `--status` to print them once. It needs the [GitHub CLI](https://cli.github.com/).
 
 The screenshots in `docs/media` come from the development-only visual preview (`?visual-preview&showcase`, synthetic data). To refresh them after a UI change, run `pnpm dev`, then `CHROME=<path to Chrome or chrome-headless-shell> node scripts/capture-readme-screenshots.mjs`.
 
