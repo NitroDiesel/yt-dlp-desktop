@@ -72,6 +72,7 @@ Settings are one JSON document; fields added after a release carry serde default
 - Tool version checks run concurrently once per launch and again only on "Check again" or when a custom tool path changes.
 - GPU detection runs real test encodes, so it is deferred until something needs it (opening New download or Settings, or a GPU conversion job) and cached per FFmpeg binary for the session.
 - The UI subscribes to narrow store slices and memoizes download rows, so a progress event re-renders only the affected row, the status bar, and an open details panel.
+- Long downloads lists mount rows near the viewport, both ends, and the last focused row with its neighbours for keyboard navigation. Gaps use measured row heights where available. Selection and actions still use the entire filtered list. An off-screen button builds every row for screen readers.
 - No continuously running CSS animation: status icons are static, progress moves with `transform`, and the analysis skeleton uses a stepped pulse only while a link is being read. The clip playhead follows the preview with `requestAnimationFrame` only while it plays.
 - Backdrop blur is drawn only behind an open modal.
 - Sidebar counts are tallied without sorting, since they recompute on every progress event.
