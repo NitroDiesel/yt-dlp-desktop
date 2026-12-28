@@ -84,7 +84,16 @@ pnpm tauri dev
 
 On macOS or Linux, run `./scripts/prepare-sidecars.sh` instead. Sidecar preparation downloads immutable official release assets and refuses to continue if a SHA-256 checksum differs from `packaging/components.json`.
 
-Useful checks:
+While editing, run only the tests for what you changed. They take a few seconds instead of most of a minute:
+
+```text
+pnpm exec vitest run <part of a test file name>
+cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib <module or test name>
+```
+
+Leave Cargo's incremental builds on and keep one build folder. `CARGO_INCREMENTAL=0` makes every rebuild two to three times slower, and a new `CARGO_TARGET_DIR` starts with a full build of all dependencies.
+
+Useful checks, all required before a pull request:
 
 ```text
 pnpm lint
