@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::domain::CodecPreference;
 use crate::integration::{
     output_files::rename,
-    process::{configure_background_process, terminate_process_tree, tie_to_app},
+    process::{configure_grouped_background_process, terminate_process_tree, tie_to_app},
 };
 
 /// Less than half a frame at any usual rate, and more than the rounding of
@@ -362,7 +362,7 @@ impl Work<'_> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        configure_background_process(&mut command);
+        configure_grouped_background_process(&mut command);
         let child = command.spawn()?;
         tie_to_app(&child);
         let pid = child.id();

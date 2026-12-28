@@ -16,6 +16,10 @@ fn main() {
     {
         return answer_engine_check(call);
     }
+    // Stands in for an FFmpeg that is still busy when the user cancels.
+    if args.iter().any(|argument| argument == "framecrc") {
+        return thread::sleep(Duration::from_secs(15));
+    }
     let scenario = args.last().map(String::as_str).unwrap_or_default();
     if scenario.contains("cancel") {
         loop {

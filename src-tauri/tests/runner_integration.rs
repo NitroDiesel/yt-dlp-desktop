@@ -565,3 +565,40 @@ async fn cancelling_a_clip_leaves_nothing_behind() {
     assert!(outcome.cancelled);
     assert!(files_in(folder.path()).is_empty());
 }
+
+#[tokio::test]
+async fn cancelling_while_a_clip_is_cut_stops_ffmpeg() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut value = request(folder.path(), "https://example.test/clip", false);
+    value.options.codec_preference = Some(CodecPreference::Vp9);
+    value.options.clip = Some(ClipOptions {
+        start_seconds: 1.0,
+        duration_seconds: 2.0,
+        precise: true,
+    });
+    let settings = AppSettings {
+        ffmpeg_path: Some(fake_engine().to_string_lossy().into_owned()),
+        ..AppSettings::default()
+    };
+    let plan = build_download_args(&value, &settings).unwrap();
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            if matches!(event, RunnerEvent::PostProcess(stage) if stage == "Cutting the clip") {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel();
+            }
+        }
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(6),
+        run_download(&fake_engine(), plan, token, sender),
+    )
+    .await
+    .expect("FFmpeg kept running after the cancellation")
+    .unwrap();
+    assert!(outcome.cancelled);
+    assert!(files_in(folder.path()).is_empty());
+}
