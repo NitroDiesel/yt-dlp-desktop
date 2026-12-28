@@ -12,6 +12,8 @@ Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in 
 
 Pull requests build and test on Windows and Linux only, because GitHub's Mac runners can take over ten minutes to start. Their two Mac checks report success without building. CI builds and tests both Mac architectures on `main` after each merge, and the Release workflow refuses a tag whose commit didn't pass it. To test a Mac-sensitive change before merging, run the `CI` workflow on its branch from the Actions tab.
 
+The last Release job, `verify-published`, checks that the release is stable and latest, that every expected file is there and nothing else, and that checksums, `latest.json`, update signatures and provenance match. After editing the release notes, run `node scripts/verify-release.mjs v<version>` to repeat everything except provenance in a few seconds, without downloading an installer. When a package is added or renamed, update that script.
+
 ## Local verification
 
 ```powershell
