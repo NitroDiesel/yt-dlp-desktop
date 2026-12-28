@@ -97,22 +97,18 @@ jobs:
           fi
 
   # Branch protection requires these four check names, and GitHub doesn't report
-  # them for a skipped matrix. Keep this matrix in step with the native job.
+  # them for a skipped matrix, so this job reports them instead.
   native-unaffected:
-    name: native (${{ matrix.os }}, ${{ matrix.target }})
+    name: ${{ matrix.check }}
     needs: changes
     if: needs.changes.outputs.native == 'false'
     strategy:
       matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-          - os: macos-26
-            target: aarch64-apple-darwin
+        check:
+          - native (windows-latest, x86_64-pc-windows-msvc)
+          - native (ubuntu-24.04, x86_64-unknown-linux-gnu)
+          - native (macos-15-intel, x86_64-apple-darwin)
+          - native (macos-15, aarch64-apple-darwin)
     runs-on: ubuntu-latest
     permissions: {}
     steps:
