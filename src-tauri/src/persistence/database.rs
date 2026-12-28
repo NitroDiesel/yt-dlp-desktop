@@ -79,7 +79,22 @@ impl Database {
     }
 
     pub async fn save_settings(&self, settings: &AppSettings) -> AppResult<()> {
-        let value = serde_json::to_string(settings)?;
+        // Pending folder migration is private to the database. AppSettings
+        // accepts the old field on read but omits it from window responses.
+        #[derive(serde::Serialize)]
+        struct StoredSettings<'a> {
+            #[serde(flatten)]
+            settings: &'a AppSettings,
+            #[serde(
+                rename = "recentDownloadDirectories",
+                skip_serializing_if = "<[String]>::is_empty"
+            )]
+            pending: &'a [String],
+        }
+        let value = serde_json::to_string(&StoredSettings {
+            settings,
+            pending: &settings.legacy_recent_download_directories,
+        })?;
         sqlx::query("INSERT INTO settings(singleton,value_json,schema_version,updated_at) VALUES(1,?,1,?) ON CONFLICT(singleton) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at")
             .bind(value).bind(Utc::now().to_rfc3339()).execute(&self.pool).await?;
         Ok(())
