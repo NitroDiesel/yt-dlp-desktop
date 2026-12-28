@@ -59,4 +59,65 @@ describe("ClipEditor", () => {
     expect(video).not.toHaveAttribute("src");
     expect(load).toHaveBeenCalledOnce();
   });
+
+  it("loops a playing preview when the source ends", () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+    const state = { ended: false };
+    Object.defineProperty(video, "ended", { get: () => state.ended });
+
+    fireEvent.play(video);
+    video.currentTime = 60;
+    state.ended = true;
+    fireEvent.pause(video);
+    fireEvent.ended(video);
+
+    expect(video.currentTime).toBe(10);
+    expect(play).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "Pause preview" })).toBeVisible();
+  });
+
+  it("stays paused when the end handle is dragged to the end of the source", () => {
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
+    render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+    Object.defineProperty(video, "readyState", { value: 4 });
+    Object.defineProperty(video, "ended", { value: true });
+
+    fireEvent.play(video);
+    fireEvent.change(screen.getByLabelText("Clip end position"), { target: { value: "60" } });
+    fireEvent.pause(video);
+    fireEvent.ended(video);
+
+    expect(pause).toHaveBeenCalled();
+    expect(video.currentTime).toBe(60);
+    expect(play).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Play preview" })).toBeVisible();
+  });
+
+  it("stops a stream that seeks back to zero", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
+    render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+
+    video.currentTime = 10;
+    fireEvent.seeked(video);
+    expect(video).toBeInTheDocument();
+
+    video.currentTime = 0;
+    fireEvent.seeked(video);
+    expect(screen.getByText(/doesn't allow a preview/)).toBeVisible();
+  });
+
+  it("does not play a stream that is shorter than the chosen start", () => {
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
+    render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+    Object.defineProperty(video, "duration", { value: 5 });
+
+    fireEvent.loadedMetadata(video);
+    expect(screen.getByText(/doesn't allow a preview/)).toBeVisible();
+  });
 });
