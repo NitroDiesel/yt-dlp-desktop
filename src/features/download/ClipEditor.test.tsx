@@ -97,27 +97,46 @@ describe("ClipEditor", () => {
     expect(screen.getByRole("button", { name: "Play preview" })).toBeVisible();
   });
 
-  it("stops a stream that seeks back to zero", () => {
-    vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
+  it("keeps to the selection when no animation frames run", () => {
     render(<Editor />);
     const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+    Object.defineProperty(video, "paused", { value: false });
+
+    video.currentTime = 31;
+    fireEvent.timeUpdate(video);
+    expect(video.currentTime).toBe(10);
+  });
+
+  it("stops a stream that seeks back to zero until the start can be reached", () => {
+    const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
+    render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
+    Object.defineProperty(video, "readyState", { value: 4 });
 
     video.currentTime = 10;
     fireEvent.seeked(video);
-    expect(video).toBeInTheDocument();
+    expect(video).toBeVisible();
 
     video.currentTime = 0;
     fireEvent.seeked(video);
     expect(screen.getByText(/doesn't allow a preview/)).toBeVisible();
+    expect(video).not.toBeVisible();
+    expect(pause).toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Clip start position"), { target: { value: "0" } });
+    fireEvent.seeked(video);
+    expect(screen.queryByText(/doesn't allow a preview/)).not.toBeInTheDocument();
+    expect(video).toBeVisible();
   });
 
   it("does not play a stream that is shorter than the chosen start", () => {
     vi.spyOn(HTMLMediaElement.prototype, "pause").mockReturnValue();
     render(<Editor />);
     const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
-    Object.defineProperty(video, "duration", { value: 5 });
+    Object.defineProperty(video, "duration", { value: 9.9 });
 
-    fireEvent.loadedMetadata(video);
+    video.currentTime = 9.9;
+    fireEvent.seeked(video);
     expect(screen.getByText(/doesn't allow a preview/)).toBeVisible();
   });
 });
