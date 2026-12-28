@@ -773,6 +773,10 @@ impl AppService {
         }
         Ok(())
     }
+    pub async fn settings(&self) -> AppSettings {
+        self.settings.read().await.clone()
+    }
+
     pub async fn save_settings(
         self: &Arc<Self>,
         mut settings: AppSettings,

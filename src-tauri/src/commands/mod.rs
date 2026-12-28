@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{
     application::{AppService, AppUpdateInfo, validate_downloaded_file},
@@ -12,7 +12,7 @@ use crate::{
         HardwareAccelerationInfo, MediaProbe,
     },
     error::{AppError, AppResult},
-    platform,
+    platform, window,
 };
 
 #[tauri::command]
@@ -84,10 +84,13 @@ pub async fn set_queue_paused(service: State<'_, Arc<AppService>>, paused: bool)
 }
 #[tauri::command]
 pub async fn save_settings(
+    app: AppHandle,
     service: State<'_, Arc<AppService>>,
     settings: AppSettings,
 ) -> AppResult<AppSettings> {
-    service.inner().clone().save_settings(settings).await
+    let saved = service.inner().clone().save_settings(settings).await?;
+    window::repaint(&app, &saved.theme);
+    Ok(saved)
 }
 #[tauri::command]
 pub async fn remember_download_directory(
@@ -173,7 +176,7 @@ pub async fn reveal_job_output(
     job_id: String,
 ) -> AppResult<()> {
     let path = validated_output(&service, &job_id).await?;
-    platform::open_path(containing_directory(&path)?).await
+    platform::reveal_path(&path, containing_directory(&path)?).await
 }
 
 fn containing_directory(path: &Path) -> AppResult<&Path> {
