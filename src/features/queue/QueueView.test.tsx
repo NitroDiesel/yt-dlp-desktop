@@ -218,6 +218,20 @@ describe("Scrolling a long downloads list", () => {
     expect(row(252)).toHaveTextContent("Video 352");
   });
 
+  it("retains surviving visible rows when the start of a scroll step is removed", () => {
+    const { row, scroll } = renderList();
+    // The viewport starts at 254, but the scroll handler rounds down to 250.
+    scroll(254 * 61);
+    const reading = row(254)!;
+    const following = row(255)!;
+    expect(reading).toHaveTextContent("Video 254");
+    act(() => useAppStore.setState(({ queue }) => ({ queue: queue.slice(251) })));
+    expect(row(3)).toBe(reading);
+    expect(row(4)).toBe(following);
+    scroll(180 * 61);
+    expect(row(3)).toBeNull();
+  });
+
   it("preserves measured heights in gaps and fills a resized viewport", () => {
     const { list, table, row, scroll } = renderList();
     function resize(target: HTMLElement, blockSize: number) {

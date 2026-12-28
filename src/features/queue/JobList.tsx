@@ -114,24 +114,31 @@ export function JobList({
   );
   const count = jobs.length;
 
-  // Removing many downloads above the view moves the rows being read far from the
-  // current scroll position. Keep them, so the browser can scroll along with them.
-  const [shown, setShown] = useState(jobs);
-  const [readingId, setReadingId] = useState<string>();
-  // Only a changed length: a progress event replaces the list too, several times a second.
-  if (shown.length !== count) {
-    setShown(jobs);
-    setReadingId(shown[rowAt(top, shown.length, offset)]?.id);
-  }
-  const reading = useMemo(
-    () => readingId ? jobs.findIndex((job) => job.id === readingId) : -1,
-    [jobs, readingId],
-  );
   const y = Math.min(top, Math.max(0, offset(count) - height));
-  const start = !windowed ? 0 : Math.max(0, rowAt(y, count, offset) - overscan);
-  const end = windowed
-    ? Math.min(count - 1, rowAt(y + height + step, count, offset) + overscan)
-    : count - 1;
+  const first = windowed ? rowAt(y, count, offset) : 0;
+  const last = windowed ? rowAt(y + height + step, count, offset) : count - 1;
+  const start = Math.max(0, first - overscan);
+  const end = Math.min(count - 1, last + overscan);
+
+  // The rounded scroll position may point to a row just above the viewport.
+  // Remember the whole visible band in its original order, including the step
+  // allowance, so deleting that row doesn't unmount the browser's scroll anchor.
+  const visible = windowed ? jobs.slice(first, last + 1).map((job) => job.id) : [];
+  const [view, setView] = useState({ count, top, visible, keep: [] as number[] });
+  if (
+    count !== view.count || top !== view.top ||
+    visible.length !== view.visible.length ||
+    visible.some((id, i) => id !== view.visible[i])
+  ) {
+    const keep: number[] = [];
+    if (windowed && view.count !== count && view.visible.length > 0) {
+      const previous = new Set(view.visible);
+      jobs.forEach((job, i) => {
+        if (previous.has(job.id)) keep.push(i);
+      });
+    }
+    setView({ count, top, visible, keep });
+  }
 
   // Keep both Tab entry points and the last focused row with its neighbours.
   // This also lets a dialog restore focus after the list scrolls away.
@@ -141,9 +148,8 @@ export function JobList({
     mounted.add(focused);
     if (focused < count - 1) mounted.add(focused + 1);
   }
-  if (windowed && reading >= 0) {
-    const last = Math.min(count - 1, reading + Math.ceil((height + step) / estimatedHeight));
-    for (let i = reading; i <= last; i++) mounted.add(i);
+  for (const i of view.keep) {
+    if (i < count) mounted.add(i);
   }
   for (let i = start; i <= end; i++) mounted.add(i);
   const rows = [...mounted].sort((a, b) => a - b);
