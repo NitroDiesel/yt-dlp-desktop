@@ -78,6 +78,12 @@ describe("downloads list", () => {
     expect(removableFiles([a], [], [a, b])).toEqual({ files: [], kept: 1 });
     // Only the last entry deletes the file, so the playlist must not be last.
     expect(removableFiles([a, mix], [], [a, mix])).toEqual({ files: [["mix", "a"]], kept: 0 });
+    const stopped = { ...job("stopped", "failed"), outputPath: a.outputPath };
+    const sharing = [a, mix, b, stopped];
+    expect(removableFiles(sharing, sharing, sharing)).toEqual({
+      files: [["stopped", "mix", "a", "b"]],
+      kept: 0,
+    });
     // Case matters outside Windows.
     const lower = at("lower", "/v/one.mp4");
     const upper = at("upper", "/v/ONE.mp4");

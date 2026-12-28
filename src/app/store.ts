@@ -8,6 +8,7 @@ import {
   isRunning,
   isVideoInPlaylist,
   jobTitle,
+  removalSelection,
   removableFiles,
   visibleDownloads,
   type DownloadFilter,
@@ -464,9 +465,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   requestRemove: (jobIds) => {
     const { queue, history } = get();
-    const jobs = (Array.isArray(jobIds) ? jobIds : [jobIds])
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs } = removalSelection(queue, history, Array.isArray(jobIds) ? jobIds : [jobIds]);
     const removable = jobs.filter((job) => !isRunning(job.status));
     if (removable.length === 0) return;
     const ids = removable.map((job) => job.id);
@@ -477,25 +476,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   cancelRemove: () => set({ removing: undefined }),
   removeJobs: async (jobIds, deleteFiles = false) => {
     const { queue, history } = get();
-    const jobs = jobIds
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs, queued, recorded } = removalSelection(queue, history, jobIds);
     const leaving = jobs.filter((job) => !isRunning(job.status));
     const started = jobs.filter((job) => isRunning(job.status));
 
     const removeEntry = async (jobId: string) => {
       // The queue refuses a download that has just started, so it goes first.
-      if (queue.some((item) => item.id === jobId)) await appApi.removeQueueJob(jobId);
-      if (history.some((item) => item.id === jobId)) await appApi.removeHistory(jobId);
+      if (queued.has(jobId)) await appApi.removeQueueJob(jobId);
+      if (recorded.has(jobId)) await appApi.removeHistory(jobId);
     };
-    const failures: Array<{ id: string; reason: unknown }> = [];
+    const failures = new Map<string, unknown>();
     const removed = new Set<string>();
     const settle = async (jobId: string, work: () => Promise<void>) => {
       try {
         await work();
         removed.add(jobId);
       } catch (reason) {
-        failures.push({ id: jobId, reason });
+        failures.set(jobId, reason);
       }
     };
 
@@ -513,22 +510,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           sharing.slice(0, -1).map((jobId) => settle(jobId, () => removeEntry(jobId))),
         );
         await settle(last, async () => {
-          const blocked = failures.find((failure) => sharing.includes(failure.id));
-          if (blocked) throw blocked.reason;
+          const blocked = sharing.find((id) => failures.has(id));
+          if (blocked !== undefined) throw failures.get(blocked);
           await appApi.trashJobOutput(last);
           await removeEntry(last);
         });
       }),
     ]);
 
-    const failed = failures.map((failure) => failure.id);
     set((state) => ({
       queue: state.queue.filter((job) => !removed.has(job.id)),
       history: state.history.filter((job) => !removed.has(job.id)),
       picked: state.picked.filter((id) => !removed.has(id)),
       removing:
-        state.removing && failures.length > 0
-          ? { jobIds: jobIds.filter((id) => failed.includes(id)), skipped: 0 }
+        state.removing && failures.size > 0
+          ? { jobIds: jobIds.filter((id) => failures.has(id)), skipped: 0 }
           : undefined,
       actionError:
         started.length === 0
@@ -541,9 +537,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? null
           : state.inspector,
     }));
-    if (failures.length === 1) throw failures[0].reason;
-    if (failures.length > 1)
-      throw `${failures.length} downloads couldn't be removed, so they stay in the list. ${String(failures[0].reason)}`;
+    const firstFailure = failures.values().next().value;
+    if (failures.size === 1) throw firstFailure;
+    if (failures.size > 1)
+      throw `${failures.size} downloads couldn't be removed, so they stay in the list. ${String(firstFailure)}`;
   },
   clearCompleted: async () => {
     await appApi.clearCompleted();
