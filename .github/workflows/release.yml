@@ -10,6 +10,9 @@ permissions:
 jobs:
   verify-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -24,6 +27,16 @@ jobs:
           test "$(sed -n 's/.*"version": "\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -1)" = "$version"
           git fetch origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      # Pull requests don't build on a Mac, so CI on main is where Mac bugs show up.
+      - name: Require passing CI on main for this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          result="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&branch=main&event=push" --jq '.workflow_runs[0] | .conclusion // .status // "missing"')"
+          if [ "$result" != success ]; then
+            echo "::error::CI on main for $GITHUB_SHA is '$result', not 'success'. Get it to pass, then re-run this job."
+            exit 1
+          fi
 
   ffmpeg-source-materials:
     needs: verify-release
