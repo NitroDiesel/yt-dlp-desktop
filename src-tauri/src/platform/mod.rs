@@ -47,8 +47,10 @@ pub async fn reveal_path(path: &Path, folder: &Path) -> AppResult<()> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = folder;
-        reveal_command(path)
+        let Some(mut command) = reveal_command(path) else {
+            return open_path(folder).await;
+        };
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -58,37 +60,34 @@ pub async fn reveal_path(path: &Path, folder: &Path) -> AppResult<()> {
 }
 
 #[cfg(windows)]
-fn reveal_command(path: &Path) -> Command {
+fn reveal_command(path: &Path) -> Option<Command> {
     let mut command = Command::new("explorer.exe");
     // Explorer parses its own command line: it wants the quotes around the path
     // alone, and would split an unquoted path at a comma. A path can't hold quotes.
-    command.raw_arg(select_argument(path));
-    command
+    command.raw_arg(select_argument(path)?);
+    Some(command)
 }
 
-/// Explorer doesn't select files given in the `\\?\` form that canonical paths have.
+/// None when Explorer can't select the file: it starts, but shows nothing useful.
 #[cfg(any(windows, test))]
-fn select_argument(path: &Path) -> std::ffi::OsString {
-    let mut argument = std::ffi::OsString::from("/select,\"");
-    match path.to_str() {
-        Some(text) => match text.strip_prefix(r"\\?\UNC\") {
-            Some(share) => {
-                argument.push(r"\\");
-                argument.push(share);
-            }
-            None => argument.push(text.strip_prefix(r"\\?\").unwrap_or(text)),
-        },
-        None => argument.push(path),
-    }
-    argument.push("\"");
-    argument
+fn select_argument(path: &Path) -> Option<String> {
+    /// Windows' MAX_PATH without the closing null.
+    const LONGEST: usize = 259;
+
+    // Explorer doesn't select files given in the `\\?\` form that canonical paths have.
+    let text = path.to_str()?;
+    let plain = match text.strip_prefix(r"\\?\UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
+    };
+    (plain.encode_utf16().count() <= LONGEST).then(|| format!("/select,\"{plain}\""))
 }
 
 #[cfg(target_os = "macos")]
-fn reveal_command(path: &Path) -> Command {
+fn reveal_command(path: &Path) -> Option<Command> {
     let mut command = Command::new("open");
     command.arg("-R").arg(path);
-    command
+    Some(command)
 }
 
 /// Starting a file manager can take a moment, but a click must do something.
@@ -148,14 +147,21 @@ mod tests {
             ),
             (r"D:\clip.mp4", r#"/select,"D:\clip.mp4""#),
         ] {
-            assert_eq!(select_argument(Path::new(path)), argument);
+            assert_eq!(select_argument(Path::new(path)).unwrap(), argument);
         }
+    }
+
+    #[test]
+    fn a_path_too_long_for_explorer_opens_the_folder_instead() {
+        let path = |length: usize| format!(r"\\?\C:\{}", "é".repeat(length - 3));
+        assert!(select_argument(Path::new(&path(259))).is_some());
+        assert!(select_argument(Path::new(&path(260))).is_none());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn finder_selects_the_file() {
-        let command = reveal_command(Path::new("/tmp/One, two.mp4"));
+        let command = reveal_command(Path::new("/tmp/One, two.mp4")).unwrap();
         let command = command.as_std();
         assert_eq!(command.get_program(), "open");
         assert!(command.get_args().eq(["-R", "/tmp/One, two.mp4"]));

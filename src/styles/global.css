@@ -1185,9 +1185,11 @@ input[type="range"] {
   contain-intrinsic-size: auto 60px;
 }
 
-/* Keeps the scroll length of rows that aren't built. */
+/* Keeps the scroll length of rows that aren't built. Chromium must anchor the
+   scroll position to a row, not to this. */
 .job-list__extent {
   position: absolute;
+  overflow-anchor: none;
   width: 1px;
   visibility: hidden;
 }
