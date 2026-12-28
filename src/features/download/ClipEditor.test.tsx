@@ -36,8 +36,8 @@ describe("ClipEditor", () => {
   });
 
   it("keeps the video loaded while a time is half typed", () => {
-    render(<Editor />);
-    const video = screen.getByLabelText("Clip preview");
+    const { unmount } = render(<Editor />);
+    const video = screen.getByLabelText<HTMLVideoElement>("Clip preview");
     const end = screen.getByLabelText("Clip end time");
 
     fireEvent.change(end, { target: { value: "0:" } });
@@ -51,5 +51,12 @@ describe("ClipEditor", () => {
     expect(screen.getByLabelText("Clip start time")).toHaveValue("0:20");
     expect(end).toHaveValue("0:30");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    const pause = vi.spyOn(video, "pause");
+    const load = vi.spyOn(video, "load");
+    unmount();
+    expect(pause).toHaveBeenCalledOnce();
+    expect(video).not.toHaveAttribute("src");
+    expect(load).toHaveBeenCalledOnce();
   });
 });

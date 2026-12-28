@@ -26,6 +26,32 @@ export function hasDeletableFile(job: DownloadJob): boolean {
   return job.status === "completed" && Boolean(job.outputPath) && !job.request.isPlaylist;
 }
 
+/**
+ * Resolve a removal in selection order. The queue has the current status, but
+ * a finished download can need removal from both lists.
+ */
+export function removalSelection(
+  queue: DownloadJob[],
+  history: DownloadJob[],
+  ids: string[],
+) {
+  const wanted = new Set(ids);
+  function index(list: DownloadJob[]) {
+    const byId = new Map<string, DownloadJob>();
+    for (const job of list) {
+      if (wanted.has(job.id) && !byId.has(job.id)) byId.set(job.id, job);
+      if (byId.size === wanted.size) break;
+    }
+    return byId;
+  }
+  const queued = index(queue);
+  const recorded = index(history);
+  const jobs = ids
+    .map((id) => queued.get(id) ?? recorded.get(id))
+    .filter((job) => job !== undefined);
+  return { jobs, queued, recorded };
+}
+
 /** The same file can be written with either slash or another case on Windows. */
 function pathKey(path: string): string {
   return /^(?:[a-z]:[\\/]|\\\\)/i.test(path)
@@ -49,18 +75,25 @@ export function removableFiles(
       job.outputPath && !leavingIds.has(job.id) ? [pathKey(job.outputPath)] : [],
     ),
   );
-  const byPath = new Map<string, string[]>();
+  const byPath = new Map<string, { singles: string[]; others: string[] }>();
   for (const job of leaving) {
     if (!job.outputPath || !hasDeletableFile(job)) continue;
     const key = pathKey(job.outputPath);
-    byPath.set(key, [...(byPath.get(key) ?? []), job.id]);
+    const group = byPath.get(key);
+    if (group) group.singles.push(job.id);
+    else byPath.set(key, { singles: [job.id], others: [] });
   }
-  // A playlist records one of its files but can't delete it, so it only goes along.
+  // Playlists can share the file but can't delete it. Collect them separately
+  // so we can put them first without shifting a long list for every entry.
   for (const job of leaving) {
-    const sharing = job.outputPath && byPath.get(pathKey(job.outputPath));
-    if (sharing && !sharing.includes(job.id)) sharing.unshift(job.id);
+    if (!job.outputPath || hasDeletableFile(job)) continue;
+    byPath.get(pathKey(job.outputPath))?.others.push(job.id);
   }
-  const files = [...byPath].filter(([key]) => !stillUsed.has(key)).map(([, ids]) => ids);
+  const files: string[][] = [];
+  for (const [key, { singles, others }] of byPath) {
+    if (!stillUsed.has(key))
+      files.push(others.length ? others.reverse().concat(singles) : singles);
+  }
   return { files, kept: byPath.size - files.length };
 }
 
@@ -107,6 +140,10 @@ export function visibleDownloads(
   history: DownloadJob[],
   filter: DownloadFilter,
 ): DownloadJob[] {
+  // History only records terminal jobs. Progress ticks in Downloading
+  // need the live queue in its existing order, without a history sort.
+  if (filter === "downloading")
+    return queue.filter((job) => filterFor(job.status) === "downloading");
   const all = mergeDownloads(queue, history);
   return filter === "all" ? all : all.filter((job) => filterFor(job.status) === filter);
 }

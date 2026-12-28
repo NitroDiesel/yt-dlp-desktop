@@ -81,6 +81,7 @@ pub fn run() {
             commands::check_app_update,
             commands::install_app_update,
             commands::refresh_hardware_acceleration,
+            commands::job_diagnostics,
             commands::remove_history_entry,
             commands::trash_job_output,
             commands::open_job_output,

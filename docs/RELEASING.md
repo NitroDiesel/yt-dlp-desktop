@@ -4,6 +4,8 @@
 
 Stable releases are built only from an annotated `vMAJOR.MINOR.PATCH` tag on `main` after the native CI and package-smoke workflows pass. The tag, `package.json`, `src-tauri/Cargo.toml`, and `src-tauri/tauri.conf.json` must contain the same version. Do not publish a package built from a dirty tree.
 
+Run `node scripts/ci-wait.mjs main` before tagging to wait for those workflows, and `node scripts/ci-wait.mjs v<version>` after pushing the tag to wait for the release. It also restarts jobs that GitHub cancelled because no runner was free.
+
 Releases are numbered from 1.0.0 (v0.1.0 to v0.1.14 came before and stay as published). Raise PATCH for fixes and MINOR for new features.
 
 Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in `packaging/components.json`. Updating any component requires reviewing its release notes and license notices, independently calculating every asset hash, preserving a durable corresponding-source path, running the fake-process integration suite, and completing installation/download/cancellation smoke tests on each platform.
