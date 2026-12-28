@@ -288,40 +288,36 @@ impl Database {
         Ok(())
     }
 
-    /// Swaps a queued download with its queued neighbour, in one transaction.
-    pub async fn reorder(&self, id: &str, direction: &str) -> AppResult<()> {
-        let mut transaction = self.pool.begin().await?;
-        let current = sqlx::query(
-            "SELECT queue_position FROM jobs WHERE id=? AND status='queued' AND in_queue=1",
+    /// Swap waiting neighbours and return the waiting IDs in queue order.
+    /// Reserve the write before reading so a concurrent progress update
+    /// cannot invalidate the snapshot before the swap.
+    pub async fn reorder(&self, id: &str, direction: &str) -> AppResult<Vec<String>> {
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut waiting: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT id, queue_position FROM jobs WHERE status='queued' AND in_queue=1 ORDER BY queue_position, created_at",
         )
-        .bind(id)
-        .fetch_optional(&mut *transaction)
+        .fetch_all(&mut *transaction)
         .await?;
-        let Some(current) = current else {
-            return Ok(());
-        };
-        let current_pos: i64 = current.get("queue_position");
-        let neighbor = if direction == "up" {
-            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position < ? ORDER BY queue_position DESC LIMIT 1").bind(current_pos).fetch_optional(&mut *transaction).await?
-        } else {
-            sqlx::query("SELECT id,queue_position FROM jobs WHERE status='queued' AND in_queue=1 AND queue_position > ? ORDER BY queue_position ASC LIMIT 1").bind(current_pos).fetch_optional(&mut *transaction).await?
-        };
-        if let Some(neighbor) = neighbor {
-            let neighbor_id: String = neighbor.get("id");
-            let neighbor_pos: i64 = neighbor.get("queue_position");
-            sqlx::query("UPDATE jobs SET queue_position=? WHERE id=?")
-                .bind(neighbor_pos)
-                .bind(id)
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("UPDATE jobs SET queue_position=? WHERE id=?")
-                .bind(current_pos)
-                .bind(neighbor_id)
-                .execute(&mut *transaction)
-                .await?;
+
+        if let Some(index) = waiting.iter().position(|(job_id, _)| job_id == id) {
+            let neighbor = if direction == "up" {
+                index.checked_sub(1)
+            } else {
+                (index + 1 < waiting.len()).then_some(index + 1)
+            };
+            if let Some(other) = neighbor {
+                for (from, to) in [(index, other), (other, index)] {
+                    sqlx::query("UPDATE jobs SET queue_position=? WHERE id=?")
+                        .bind(waiting[to].1)
+                        .bind(&waiting[from].0)
+                        .execute(&mut *transaction)
+                        .await?;
+                }
+                waiting.swap(index, other);
+            }
         }
         transaction.commit().await?;
-        Ok(())
+        Ok(waiting.into_iter().map(|(id, _)| id).collect())
     }
 }
 
@@ -607,6 +603,41 @@ mod tests {
         assert_eq!(
             ids(&db.queue().await.unwrap()),
             ["now-1", "a", "now-2", "b"]
+        );
+    }
+
+    #[tokio::test]
+    async fn reorder_returns_only_listed_waiting_ids_in_persisted_order() {
+        let (_directory, db) = open().await;
+        for id in ["a", "running", "hidden", "b", "done", "c"] {
+            db.insert_job(&queued(id), false).await.unwrap();
+        }
+        assert!(db.claim("running", "now").await.unwrap());
+        sqlx::query("UPDATE jobs SET in_queue=0 WHERE id='hidden'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE jobs SET status='completed' WHERE id='done'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        for (id, direction, order) in [
+            ("c", "up", ["a", "c", "b"]),
+            ("c", "up", ["c", "a", "b"]),
+            ("c", "up", ["c", "a", "b"]),
+            ("b", "down", ["c", "a", "b"]),
+            ("running", "down", ["c", "a", "b"]),
+            ("hidden", "up", ["c", "a", "b"]),
+            ("missing", "up", ["c", "a", "b"]),
+            ("c", "down", ["a", "c", "b"]),
+        ] {
+            assert_eq!(db.reorder(id, direction).await.unwrap(), order);
+            assert_eq!(ids(&db.next_queued(10).await.unwrap()), order);
+        }
+        assert_eq!(
+            ids(&db.queue().await.unwrap()),
+            ["a", "running", "c", "done", "b"]
         );
     }
 

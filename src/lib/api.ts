@@ -22,9 +22,9 @@ export const appApi = {
   removeQueueJob: (jobId: string) =>
     invoke<void>("remove_queue_job", { jobId }),
   clearCompleted: () => invoke<void>("clear_completed_jobs"),
-  /** Moves a waiting job and returns the reordered queue. */
+  /** Moves a waiting job and returns waiting IDs in queue order. */
   reorderJob: (jobId: string, direction: "up" | "down") =>
-    invoke<DownloadJob[]>("reorder_job", { jobId, direction }),
+    invoke<string[]>("reorder_job", { jobId, direction }),
   setQueuePaused: (paused: boolean) =>
     invoke<void>("set_queue_paused", { paused }),
   saveSettings: (settings: AppSettings) =>
