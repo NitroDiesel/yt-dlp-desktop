@@ -81,8 +81,8 @@ describe("ci-wait", () => {
   it("needs every CI and Package smoke job to succeed on main, and no others", () => {
     const smoke = (conclusion, options) => check("package", conclusion, { run: 2, workflow: "Package smoke", ...options });
     const onMain = (...nodes) => judge(commitWith(check("native", "SUCCESS"), ...nodes), "main", NOW);
-    const codeql = check("analyze", "SKIPPED", { run: 3, workflow: "CodeQL" });
-    expect(onMain(smoke("SUCCESS"), codeql)).toMatchObject({ failed: [], missing: [], running: false });
+    const update = (conclusion) => check("Dependabot", conclusion, { run: 3, workflow: "npm_and_yarn in / - Update #1" });
+    expect(onMain(smoke("SUCCESS"), update("FAILURE"), update(null))).toMatchObject({ failed: [], missing: [], running: false });
     expect(onMain(smoke("SKIPPED")).failed).toEqual(["package"]);
     expect(onMain(smoke("NEUTRAL")).failed).toEqual(["package"]);
     // The audit action's own check can land under Package smoke without being one of its jobs.
@@ -142,6 +142,13 @@ describe("ci-wait", () => {
       expect(await main(["dead"])).toBe(1);
       expect(Date.now() - NOW).toBe(90 * 60_000);
       await expect(main(["--status", "dead"])).rejects.toThrow("stalled");
+    });
+
+    it("stops at once when gh isn't signed in", async () => {
+      execFile.mockImplementation((_file, _args, _options, done) => done(Object.assign(new Error("login"), { code: 4 })));
+      expect(await main(["dead"])).toBe(2);
+      expect(execFile).toHaveBeenCalledOnce();
+      expect(console.error).toHaveBeenLastCalledWith(expect.stringContaining("gh auth login"));
     });
 
     it("keeps to 90 minutes when many restarts stall one after another", async () => {
