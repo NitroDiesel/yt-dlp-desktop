@@ -174,6 +174,9 @@ export function JobList({
         role="list"
         className="job-list"
         aria-label={label}
+        // WebKit styles new rows and gaps only after laying out the old ones, and
+        // pulls the scroll back if the list is shorter in between.
+        style={windowed ? { minHeight: offset(count) } : undefined}
       >
         {rows.map((index, position) => {
           const job = jobs[index];
