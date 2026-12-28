@@ -57,6 +57,9 @@ jobs:
           working-directory: src-tauri
 
   native:
+    # Branch protection keys on the original check names. Keep those IDs stable
+    # while the runner images change independently of the target architecture.
+    name: native (${{ matrix.check || matrix.os }}, ${{ matrix.target }})
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -66,10 +69,12 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: macos-15-intel
+          - os: macos-26-intel
+            check: macos-15-intel
             target: x86_64-apple-darwin
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
+            check: macos-15
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
