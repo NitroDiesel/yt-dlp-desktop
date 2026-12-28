@@ -31,6 +31,12 @@ Application service ───── Queue scheduler
 - `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI.
 - `commands`: the only Tauri command surface exposed to the frontend.
 
+## Single instance
+
+Launching the app again focuses the open window, because a second copy would claim the same queued downloads. On Linux the lock is a name on the D-Bus session bus. Without a session bus, or with one at a `unixexec:` address, the app still starts but can't find another copy.
+
+The plugin comes from a pinned commit of tauri-apps/plugins-workspace#3759, not yet merged, because its 2.5.5 release uses a zbus version with RUSTSEC-2026-0724. Return to the published plugin once a release uses zbus 6.9 or later: remove `[patch.crates-io]` from `src-tauri/Cargo.toml`.
+
 ## Process lifecycle
 
 1. The UI asks Rust to probe a URL. Rust validates the input and invokes the selected yt-dlp executable directly, never through a shell.
@@ -41,6 +47,8 @@ Application service ───── Queue scheduler
 6. Cancellation targets the whole process group or tree. On Unix it interrupts gracefully, then kills after a bounded wait; on Windows a windowless process ignores a graceful `taskkill`, so the tree is ended at once. On Windows every yt-dlp and FFmpeg process also joins a kill-on-close job object, so nothing it started outlives the app, even after a crash. Exiting cancels running downloads, waits up to five seconds, and records them as interrupted.
 7. Optional GPU conversion re-checks the driver, automatically selects a working NVENC or AMF encoder for the requested codec, and writes a unique temporary MKV beside the source. The main video is encoded; audio, subtitles, cover images, and attachments are copied, except that MP4 text subtitles become SRT, data streams are dropped (Matroska can't hold either), and 10-bit video is reduced to 8 bits for H.264. The output takes the first free name and never replaces a file. The source is removed only after the GPU output is finalized and only if this job downloaded it; if it can't be deleted, the job still completes with a warning in its details. Failures and cancellation preserve the source and remove the temporary file.
 8. Output paths are accepted only from successful child-process output, persisted, and used for open, reveal, and delete actions.
+
+Queue moves run in click order. The swap transaction returns only waiting job IDs in queue order. The UI reorders matching rows in its current list, preserving progress events, additions and removals that arrived during the move.
 
 ### Output files
 
@@ -54,22 +62,28 @@ A new job never reuses, changes, or replaces a file it didn't create, unless **R
 
 ## Persistence and recovery
 
-The database lives in the per-user Tauri application-data directory. Jobs, settings, dependency metadata, and the bounded diagnostic tail are transactional. At startup, work left in an active state is marked `interrupted`; queued work is scheduled again, unless the user paused the queue, which stays paused across restarts. A record or settings document this version cannot read, for example after a downgrade, is skipped or set aside instead of stopping startup. Completed and failed records remain in history until the user removes them. A download removed from every list is deleted from the database, with its URL, path, and diagnostics; startup also deletes records that older versions only hid and gives every queued download its own position. Removing several downloads and keeping their files takes the completed and waiting ones off in transactions of at most 500, each under the scheduling lock, and reports an outcome per download; running ones stay, and stopped ones are removed one by one because their partial files are cleaned up too. The UI shows the queue and history as one downloads list; "Clear list" in the Completed view removes completed records from both, never the files. Removing one completed single download asks whether to keep its file or delete it too; deleting re-validates the recorded path inside the job's destination and moves the file to the Recycle Bin or Trash (the `trash` crate), never a permanent delete. A playlist records only one of its files, so its files are never deleted this way. A file that another listed download also records is kept, and a file in a folder that cannot be reached (an unplugged drive) is reported, not treated as already gone.
+The database lives in the per-user Tauri application-data directory. Jobs, settings, dependency metadata, and the bounded diagnostic tail are transactional. At startup, work left in an active state is marked `interrupted`; queued work is scheduled again, unless the user paused the queue, which stays paused across restarts. A record or settings document this version cannot read, for example after a downgrade, is skipped or set aside instead of stopping startup. Completed and failed records remain in history until the user removes them. A download removed from every list is deleted from the database, with its URL, path, and diagnostics; startup also deletes records that older versions only hid, and renumbers the listed downloads only when some share a position or have an unusable one. Removing several downloads and keeping their files takes the completed and waiting ones off in transactions of at most 500, each under the scheduling lock, and reports an outcome per download; running ones stay, and stopped ones are removed one by one because their partial files are cleaned up too. The UI shows the queue and history as one downloads list; "Clear list" in the Completed view removes completed records from both, never the files. Removing one completed single download asks whether to keep its file or delete it too; deleting re-validates the recorded path inside the job's destination and moves the file to the Recycle Bin or Trash (the `trash` crate), never a permanent delete. A playlist records only one of its files, so its files are never deleted this way. A file that another listed download also records is kept, and a file in a folder that cannot be reached (an unplugged drive) is reported, not treated as already gone.
 
 Settings are one JSON document; fields added after a release carry serde defaults, so older saved settings still load (for example, a missing accent color reads as Blue). The one exception to SQLite is whether the sidebar is collapsed to its icon rail: it is a window-layout preference, kept in the webview's local storage and never sent to Rust.
 
 ## Resource use
 
-- Tool version checks run concurrently once per launch and again only on "Check again" or when a custom tool path changes.
+- Startup thumbnail sync reads only the ID and optional image URL of each listed download, once even if it appears in both lists. It keeps cached images for listed IDs with unreadable requests and drops cached URLs before fetching missing images.
+- The window subscribes to job events before requesting settings, queue, history and pause state. It keeps the latest event for each job while that snapshot loads. The snapshot never looks up tool paths or starts processes.
+- The window then requests tool versions in the background. Rust checks all four concurrently. "Check again", a changed tool path or a successful engine update starts a fresh scan. Only the latest scan updates the window. Reading a link doesn't wait for the check. It is blocked only once yt-dlp is known to be missing.
 - GPU detection runs real test encodes, so it is deferred until something needs it (opening New download or Settings, or a GPU conversion job) and cached per FFmpeg binary for the session.
 - The UI subscribes to narrow store slices and memoizes download rows, so a progress event re-renders only the affected row, the status bar, and an open details panel.
+- Long downloads lists mount rows near the viewport, both ends, and the last focused row with its neighbours for keyboard navigation. Gaps use measured row heights where available. Selection and actions still use the entire filtered list. An off-screen button builds every row for screen readers.
 - No continuously running CSS animation: status icons are static, progress moves with `transform`, and the analysis skeleton uses a stepped pulse only while a link is being read. The clip playhead follows the preview with `requestAnimationFrame` only while it plays.
 - Backdrop blur is drawn only behind an open modal.
 - Sidebar counts are tallied without sorting, since they recompute on every progress event.
 - Analysis picks the smallest thumbnail at least 240px wide, and rows load it lazily, so a long list decodes small images. The clip preview attaches its stream only while the clip editor is open and releases the buffers when it closes.
+- At launch each candidate download folder gets one second to answer. A missing folder is skipped. If a check times out, the app keeps that folder and saves any untried folders from older settings in SQLite for the next launch. Confirming a folder or choosing a new destination clears those fallbacks.
 - Release builds use link-time optimization, one codegen unit, and stripped symbols for a smaller binary.
 
 Schema changes must be additive migrations. Released migrations are immutable. A future change that cannot be rolled back must include a backup/export path before the migration ships.
+
+The initial queue and history snapshot uses `null` for deferred diagnostic lines and `[]` for an empty log. Rust validates each record while streaming it. Expanding Technical details fetches the saved lines for that listed job ID. Live events and database writes still carry full logs.
 
 ## Security boundaries
 

@@ -151,13 +151,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ThumbnailStore::new(dir.path().join("thumbnails"));
         std::fs::create_dir_all(store.dir()).unwrap();
-        std::fs::write(store.dir().join(JOB), [0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
-        std::fs::write(store.dir().join("stale"), b"old").unwrap();
+        // Valid image data makes rejection depend on the ID, not the file contents.
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0];
+        std::fs::write(store.dir().join(JOB), jpeg).unwrap();
+        std::fs::write(store.dir().join("stale"), jpeg).unwrap();
+        std::fs::write(dir.path().join("outside.jpg"), jpeg).unwrap();
 
         assert!(store.has(JOB));
         assert_eq!(store.read(JOB).await.unwrap().1, "image/jpeg");
         // Anything but a job ID is refused, so no other file can be read.
-        assert!(store.read("../workspace.sqlite3").await.is_none());
+        assert!(store.read("../outside.jpg").await.is_none());
         assert!(store.read("stale").await.is_none());
 
         store.prune(&HashSet::from([JOB.to_owned()])).await;
@@ -169,17 +172,15 @@ mod tests {
     async fn refuses_insecure_links_without_a_request() {
         let dir = tempfile::tempdir().unwrap();
         let store = ThumbnailStore::new(dir.path().to_path_buf());
-        assert!(
-            store
-                .fetch(JOB, "http://i.example/a.jpg", None)
-                .await
-                .is_err()
-        );
-        assert!(
+        assert!(matches!(
+            store.fetch(JOB, "http://i.example/a.jpg", None).await,
+            Err(AppError::Validation(_))
+        ));
+        assert!(matches!(
             store
                 .fetch("not-a-job", "https://i.example/a.jpg", None)
-                .await
-                .is_err()
-        );
+                .await,
+            Err(AppError::Validation(_))
+        ));
     }
 }

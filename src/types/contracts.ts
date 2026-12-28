@@ -173,7 +173,8 @@ export interface DownloadJob {
   outputPath?: string;
   errorCategory?: string;
   errorMessage?: string;
-  diagnostics: string[];
+  /** null means the initial snapshot deferred a nonempty diagnostic log. */
+  diagnostics: string[] | null;
 }
 
 /** What a batch removal did with one download; "kept" has to be removed on its own. */
@@ -262,7 +263,6 @@ export interface AppSnapshot {
   settings: AppSettings;
   queue: DownloadJob[];
   history: DownloadJob[];
-  dependencies: DependencyInfo[];
   hardwareAcceleration: HardwareAccelerationInfo;
   queuePaused: boolean;
 }

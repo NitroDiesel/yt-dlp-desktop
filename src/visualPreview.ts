@@ -1,5 +1,5 @@
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { AppSnapshot, DownloadJob, MediaProbe } from "./types/contracts";
+import type { AppSnapshot, DependencyInfo, DownloadJob, MediaProbe } from "./types/contracts";
 
 /** Offline stand-in thumbnails: a soft two-tone gradient per row. */
 function previewThumbnail(index: number): string {
@@ -74,6 +74,37 @@ function showcaseJobs(): DownloadJob[] {
   ];
 }
 
+const dependencies: DependencyInfo[] = [
+  {
+    kind: "yt_dlp",
+    status: "available",
+    source: "bundled",
+    version: "2026.07.04",
+    path: "resources\\yt-dlp.exe",
+  },
+  {
+    kind: "ffmpeg",
+    status: "available",
+    source: "bundled",
+    version: "8.0",
+    path: "resources\\ffmpeg.exe",
+  },
+  {
+    kind: "ffprobe",
+    status: "available",
+    source: "bundled",
+    version: "8.0",
+    path: "resources\\ffprobe.exe",
+  },
+  {
+    kind: "javascript_runtime",
+    status: "available",
+    source: "bundled",
+    version: "deno 2.4.3",
+    path: "resources\\deno.exe",
+  },
+];
+
 const snapshot: AppSnapshot = {
   settings: {
     downloadDirectory: "C:\\Users\\Demo\\Downloads",
@@ -92,36 +123,6 @@ const snapshot: AppSnapshot = {
   },
   queue: [],
   history: [],
-  dependencies: [
-    {
-      kind: "yt_dlp",
-      status: "available",
-      source: "bundled",
-      version: "2026.07.04",
-      path: "resources\\yt-dlp.exe",
-    },
-    {
-      kind: "ffmpeg",
-      status: "available",
-      source: "bundled",
-      version: "8.0",
-      path: "resources\\ffmpeg.exe",
-    },
-    {
-      kind: "ffprobe",
-      status: "available",
-      source: "bundled",
-      version: "8.0",
-      path: "resources\\ffprobe.exe",
-    },
-    {
-      kind: "javascript_runtime",
-      status: "available",
-      source: "bundled",
-      version: "deno 2.4.3",
-      path: "resources\\deno.exe",
-    },
-  ],
   hardwareAcceleration: {
     status: "available",
     message: "NVIDIA NVENC is available through the installed driver.",
@@ -194,14 +195,15 @@ export async function installVisualPreview() {
         case "plugin:app|version":
           return "1.1.0";
         case "refresh_dependencies":
+          return dependencies;
         case "update_engine":
-          return snapshot.dependencies;
+          return null;
         case "refresh_hardware_acceleration":
           return snapshot.hardwareAcceleration;
         case "remove_unstopped_jobs":
           return (payload as { jobIds: string[] }).jobIds.map((jobId) => ({ jobId, outcome: "removed" }));
         case "reorder_job":
-          return snapshot.queue;
+          return snapshot.queue.filter((job) => job.status === "queued").map((job) => job.id);
         case "save_settings":
         case "remember_download_directory":
           return snapshot.settings;
