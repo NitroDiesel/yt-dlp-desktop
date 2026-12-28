@@ -29,9 +29,19 @@ jobs:
           version: 11.28.10
           cache: true
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: pnpm test
-      - run: pnpm build
+      - name: Lint, test and build in parallel
+        shell: bash
+        run: |
+          pnpm lint & lint=$!
+          pnpm test & tests=$!
+          pnpm build & build=$!
+
+          # Wait for all three even on failure so every diagnostic reaches the log.
+          status=0
+          wait "$lint" || { echo "::error::Lint failed"; status=1; }
+          wait "$tests" || { echo "::error::Tests failed"; status=1; }
+          wait "$build" || { echo "::error::Build failed"; status=1; }
+          exit "$status"
 
   security:
     runs-on: ubuntu-latest
