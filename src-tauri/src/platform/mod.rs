@@ -45,12 +45,18 @@ pub async fn reveal_path(path: &Path, folder: &Path) -> AppResult<()> {
             return open_path(folder).await;
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        let Some(mut command) = reveal_command(path) else {
+        let path = path.to_owned();
+        let selected = tokio::task::spawn_blocking(move || select_in_explorer(&path)).await;
+        if !matches!(selected, Ok(true)) {
             return open_path(folder).await;
-        };
-        command
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = folder;
+        reveal_command(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -60,34 +66,54 @@ pub async fn reveal_path(path: &Path, folder: &Path) -> AppResult<()> {
 }
 
 #[cfg(windows)]
-fn reveal_command(path: &Path) -> Option<Command> {
-    let mut command = Command::new("explorer.exe");
-    // Explorer parses its own command line: it wants the quotes around the path
-    // alone, and would split an unquoted path at a comma. A path can't hold quotes.
-    command.raw_arg(select_argument(path)?);
-    Some(command)
+fn select_in_explorer(path: &Path) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        UI::Shell::{SHOpenFolderAndSelectItems, SHParseDisplayName},
+    };
+
+    let Some(name) = explorer_name(path) else {
+        return false;
+    };
+
+    // SAFETY: COM setup, Shell calls and cleanup stay on this blocking thread.
+    // The name is NUL-terminated and lives through parsing. With zero children
+    // the Shell takes the absolute ID list of the file to select.
+    unsafe {
+        if CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) < 0 {
+            return false;
+        }
+        let mut item = null_mut();
+        let parsed = SHParseDisplayName(name.as_ptr(), null_mut(), &mut item, 0, null_mut());
+        let selected =
+            parsed >= 0 && !item.is_null() && SHOpenFolderAndSelectItems(item, 0, null(), 0) >= 0;
+
+        // CoTaskMemFree accepts null. Even S_FALSE from CoInitializeEx needs balancing.
+        CoTaskMemFree(item.cast());
+        CoUninitialize();
+        selected
+    }
 }
 
-/// None when Explorer can't select the file: it starts, but shows nothing useful.
+/// Explorer expects an ordinary path even when canonicalization added a verbatim prefix.
 #[cfg(any(windows, test))]
-fn select_argument(path: &Path) -> Option<String> {
-    /// Windows' MAX_PATH without the closing null.
-    const LONGEST: usize = 259;
-
-    // Explorer doesn't select files given in the `\\?\` form that canonical paths have.
+fn explorer_name(path: &Path) -> Option<Vec<u16>> {
+    const MAX_PATH: usize = 260; // Includes the terminating NUL.
     let text = path.to_str()?;
     let plain = match text.strip_prefix(r"\\?\UNC\") {
         Some(share) => format!(r"\\{share}"),
         None => text.strip_prefix(r"\\?\").unwrap_or(text).to_owned(),
     };
-    (plain.encode_utf16().count() <= LONGEST).then(|| format!("/select,\"{plain}\""))
+    let name: Vec<_> = plain.encode_utf16().chain([0]).collect();
+    (name.len() <= MAX_PATH).then_some(name)
 }
 
 #[cfg(target_os = "macos")]
-fn reveal_command(path: &Path) -> Option<Command> {
+fn reveal_command(path: &Path) -> Command {
     let mut command = Command::new("open");
     command.arg("-R").arg(path);
-    Some(command)
+    command
 }
 
 /// Starting a file manager can take a moment, but a click must do something.
@@ -135,33 +161,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explorer_selects_paths_with_spaces_and_commas() {
-        for (path, argument) in [
+    fn explorer_receives_plain_null_terminated_paths() {
+        for (path, plain) in [
             (
                 r"\\?\C:\My Videos\One, two.mp4",
-                r#"/select,"C:\My Videos\One, two.mp4""#,
+                r"C:\My Videos\One, two.mp4",
             ),
-            (
-                r"\\?\UNC\server\share\clip.mp4",
-                r#"/select,"\\server\share\clip.mp4""#,
-            ),
-            (r"D:\clip.mp4", r#"/select,"D:\clip.mp4""#),
+            (r"\\?\UNC\server\share\clip.mp4", r"\\server\share\clip.mp4"),
+            (r"D:\café🎬.mp4", r"D:\café🎬.mp4"),
         ] {
-            assert_eq!(select_argument(Path::new(path)).unwrap(), argument);
+            let name = explorer_name(Path::new(path)).unwrap();
+            assert_eq!(String::from_utf16(&name).unwrap(), format!("{plain}\0"));
         }
     }
 
     #[test]
-    fn a_path_too_long_for_explorer_opens_the_folder_instead() {
-        let path = |length: usize| format!(r"\\?\C:\{}", "é".repeat(length - 3));
-        assert!(select_argument(Path::new(&path(259))).is_some());
-        assert!(select_argument(Path::new(&path(260))).is_none());
+    fn explorer_limit_counts_utf16_units_after_removing_the_prefix() {
+        let path = format!(r"\\?\C:\{}🎬", "x".repeat(254));
+        assert!(explorer_name(Path::new(&path)).is_some());
+        assert!(explorer_name(Path::new(&format!("{path}x"))).is_none());
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn finder_selects_the_file() {
-        let command = reveal_command(Path::new("/tmp/One, two.mp4")).unwrap();
+        let command = reveal_command(Path::new("/tmp/One, two.mp4"));
         let command = command.as_std();
         assert_eq!(command.get_program(), "open");
         assert!(command.get_args().eq(["-R", "/tmp/One, two.mp4"]));

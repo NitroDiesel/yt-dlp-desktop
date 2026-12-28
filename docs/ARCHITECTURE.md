@@ -28,7 +28,7 @@ Application service ───── Queue scheduler
 - `integration/ffmpeg`: runtime NVENC/AMF capability probes and the cancellation-safe, non-destructive GPU conversion stage.
 - `integration/dependencies`: bundled and explicitly selected custom executable discovery and version checks.
 - `persistence`: migrations and SQLite queries. Migration `0001_initial.sql` is applied from the first release; `0002_app_state.sql` adds a small key-value table for app state that is not a user setting, such as a paused queue.
-- `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI. Reveal selects the file: `open -R` on macOS, `explorer /select` on Windows, and the file manager's D-Bus `ShowItems` call on Linux. It opens the folder when no Linux file manager answers or a Windows path is too long for Explorer.
+- `platform` handles open, reveal, and move-to-trash actions for a validated completed job. Reveal selects the file with `open -R` on macOS, `SHOpenFolderAndSelectItems` on a blocking COM thread on Windows, or the file manager's D-Bus `ShowItems` call on Linux. It opens the folder if no Linux file manager answers, Windows selection fails, or the Windows path exceeds 259 UTF-16 units.
 - `window`: opens the main window once the settings are read, hidden until its page has loaded. A script gives the page its saved theme, accent and motion setting before the first paint, so another theme never flashes at launch.
 - `commands`: the only Tauri command surface exposed to the frontend.
 
@@ -60,6 +60,10 @@ A new job never reuses, changes, or replaces a file it didn't create, unless **R
 - Clips add their section to the name: `Title [id] [clip 1m05s-1m30s].mp4`.
 - Playlist jobs download straight into the destination and skip items that already exist, so a retry or a repeat run continues instead of downloading everything again. The runner reports such an item as not created by the job. This is yt-dlp's own behavior, with two consequences: a repeat run in another quality also skips the items already there, and an audio-only playlist job can take an existing video with the same name for its download, convert it, and delete it.
 - With `--max-downloads`, yt-dlp exits with code 101 at the limit. That is a success if a file was reported.
+
+### Checking Show in folder on Windows
+
+Use a new destination containing a decoy file named `Aardvark.mp4`. Download a file named `One, two.mp4` there, then click **Show in folder**. Check that Explorer selects only the downloaded file. Select the decoy and repeat with the folder still open. Repeat in a fresh folder with a non-ASCII filename. For a full path longer than 259 UTF-16 units in a shorter folder, check that Explorer opens the correct folder.
 
 ## Persistence and recovery
 
