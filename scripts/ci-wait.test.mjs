@@ -91,6 +91,17 @@ describe("ci-wait", () => {
     expect(onMain(smoke("SUCCESS"), smoke("NEUTRAL", { job: false })).failed).toEqual([]);
   });
 
+  it("accepts pull-request-only jobs that main skips, but not a skipped build", () => {
+    const smoke = check("package", "SUCCESS", { run: 2, workflow: "Package smoke" });
+    // GitHub names a skipped matrix after its unexpanded name.
+    const onMain = (...nodes) => judge(commitWith(check("frontend", "SUCCESS"), smoke, ...nodes), "main", NOW);
+    expect(onMain(check("matrix.check", "SKIPPED")).failed).toEqual([]);
+    expect(onMain(check("matrix.check", "FAILURE")).failed).toEqual(["matrix.check"]);
+    for (const name of ["native", "native (matrix.platform.os, matrix.platform.target)"]) {
+      expect(onMain(check(name, "SKIPPED")).failed).toEqual([name]);
+    }
+  });
+
   it("keeps waiting between dependent jobs and right after the last one", () => {
     expect(verdict(check("package", "SUCCESS", { suite: "IN_PROGRESS" })).running).toBe(true);
     expect(verdict(check("a", "SUCCESS", { at: "2026-12-26T11:59:50Z" })).settled).toBe(false);

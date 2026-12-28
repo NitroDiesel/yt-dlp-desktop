@@ -24,8 +24,8 @@ const NO_CHECKS_MS = 2 * 60_000;
 const SETTLE_MS = 30_000;
 
 const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
-/** A release needs every job of these to have succeeded on main. */
-const REQUIRED = ["CI", "Package smoke"];
+/** A release needs every one of these jobs to have succeeded on main. CI also has jobs that only pull requests run. */
+const REQUIRED = { CI: ["frontend", "security", "native"], "Package smoke": ["package"] };
 const COMMIT = `... on Commit { oid statusCheckRollup { contexts(first: 100) { nodes { ... on CheckRun {
   name status conclusion completedAt detailsUrl steps(first: 1) { totalCount } annotations(first: 10) { nodes { message } }
   checkSuite { status workflowRun { databaseId workflow { name } } }
@@ -74,9 +74,10 @@ export function judge(commit, target, now = Date.now()) {
     runs.set(id, [...(runs.get(id) ?? []), check]);
   }
   // GitHub files checks made by actions under any workflow. Only real jobs link to a job.
-  const required = (check, names = REQUIRED) =>
+  // A matrix job is named after its job and values, such as "native (macos-15, ...)".
+  const required = (check) =>
     target === "main" &&
-    names.includes(check.checkSuite.workflowRun.workflow.name) &&
+    REQUIRED[check.checkSuite.workflowRun.workflow.name]?.includes(check.name.split(" (")[0]) &&
     check.detailsUrl?.includes("/job/");
   const bad = (check) =>
     check.status === "COMPLETED" &&
@@ -99,7 +100,11 @@ export function judge(commit, target, now = Date.now()) {
   const noRunner = checks.filter((check) => bad(check) && neverStarted(check)).map((check) => check.name);
   const pending = checks.filter((check) => check.status !== "COMPLETED").map((check) => check.name);
   const missing =
-    target === "main" ? REQUIRED.filter((name) => !checks.some((check) => required(check, [name]))) : [];
+    target === "main"
+      ? Object.keys(REQUIRED).filter(
+          (name) => !checks.some((check) => required(check) && check.checkSuite.workflowRun.workflow.name === name),
+        )
+      : [];
   // Between two dependent jobs every check is done but the workflow is not.
   const running =
     pending.length > 0 || checks.some((check) => check.checkSuite.status !== "COMPLETED");
