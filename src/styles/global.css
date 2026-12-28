@@ -1134,6 +1134,7 @@ input[type="range"] {
 
 /* Framed like a desktop list control; columns drop out as the table narrows. */
 .job-table {
+  position: relative;
   flex: 1;
   min-height: 0;
   margin: 0 16px 12px 24px;
@@ -1182,6 +1183,15 @@ input[type="range"] {
   /* Progress on a built row out of view costs no layout. */
   content-visibility: auto;
   contain-intrinsic-size: auto 60px;
+}
+
+/* Keeps the scroll length of rows that aren't built. Chromium must anchor the
+   scroll position to a row, not to this. */
+.job-list__extent {
+  position: absolute;
+  overflow-anchor: none;
+  width: 1px;
+  visibility: hidden;
 }
 
 /* For screen readers only: outside the Tab order and never on screen. */

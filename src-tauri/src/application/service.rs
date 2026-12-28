@@ -23,7 +23,7 @@ use super::updates::{AppUpdateInfo, AppUpdates};
 use crate::{
     domain::{
         AppSettings, AppSnapshot, DependencyInfo, DownloadJob, DownloadProgress, DownloadRequest,
-        HardwareAccelerationInfo, JobStatus, MediaProbe,
+        HardwareAccelerationInfo, JobStatus, MediaProbe, RemovalResult,
     },
     error::{AppError, AppResult},
     integration::{
@@ -737,6 +737,13 @@ impl AppService {
         Ok(())
     }
 
+    /// Takes completed and waiting downloads off every list at once. A waiting one
+    /// can't start meanwhile, and no files are touched.
+    pub async fn remove_unstopped(&self, ids: &[String]) -> AppResult<Vec<RemovalResult>> {
+        let _guard = self.scheduler.lock().await;
+        self.db.remove_unstopped(ids).await
+    }
+
     /// Takes a download off the history list.
     pub async fn remove_history(&self, id: &str) -> AppResult<()> {
         let job = self.db.job(id).await.ok();
@@ -773,6 +780,10 @@ impl AppService {
         }
         Ok(())
     }
+    pub async fn settings(&self) -> AppSettings {
+        self.settings.read().await.clone()
+    }
+
     pub async fn save_settings(
         self: &Arc<Self>,
         mut settings: AppSettings,

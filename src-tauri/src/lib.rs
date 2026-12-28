@@ -5,6 +5,7 @@ pub mod error;
 pub mod integration;
 mod persistence;
 mod platform;
+mod window;
 
 use std::sync::Arc;
 
@@ -60,7 +61,9 @@ pub fn run() {
             .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
             tauri::async_runtime::block_on(service.start())
                 .map_err(|error| Box::<dyn std::error::Error>::from(error.to_string()))?;
+            let settings = tauri::async_runtime::block_on(service.settings());
             app.manage(service);
+            window::open(app.handle(), &settings)?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -71,6 +74,7 @@ pub fn run() {
             commands::cancel_job,
             commands::retry_job,
             commands::remove_queue_job,
+            commands::remove_unstopped_jobs,
             commands::clear_completed_jobs,
             commands::reorder_job,
             commands::set_queue_paused,
