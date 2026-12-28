@@ -168,15 +168,17 @@ export function JobList({
           Show all {count} downloads
         </button>
       )}
+      {/* WebKit styles new rows and gaps only after laying out the old ones, and pulls
+          the scroll back if the table is shorter in between. This sits beside the
+          list: a list that changes its own size turns off scroll anchoring, so
+          removing earlier rows would move the ones in view. */}
+      {windowed && <div aria-hidden="true" className="job-list__extent" style={{ height: offset(count) }} />}
       {/* WebKit drops the list role from an unstyled list, so it is stated here. */}
       <ul
         ref={list}
         role="list"
         className="job-list"
         aria-label={label}
-        // WebKit styles new rows and gaps only after laying out the old ones, and
-        // pulls the scroll back if the list is shorter in between.
-        style={windowed ? { minHeight: offset(count) } : undefined}
       >
         {rows.map((index, position) => {
           const job = jobs[index];

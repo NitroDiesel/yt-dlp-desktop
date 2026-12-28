@@ -28,7 +28,8 @@ Application service ───── Queue scheduler
 - `integration/ffmpeg`: runtime NVENC/AMF capability probes and the cancellation-safe, non-destructive GPU conversion stage.
 - `integration/dependencies`: bundled and explicitly selected custom executable discovery and version checks.
 - `persistence`: migrations and SQLite queries. Migration `0001_initial.sql` is applied from the first release; `0002_app_state.sql` adds a small key-value table for app state that is not a user setting, such as a paused queue.
-- `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI.
+- `platform`: the narrow open, reveal, and move-to-trash adapter. It receives a persisted completed job ID, not an arbitrary path from the UI. Reveal selects the file: `open -R` on macOS, `explorer /select` on Windows, and the file manager's D-Bus `ShowItems` call on Linux. It opens the folder when no Linux file manager answers or a Windows path is too long for Explorer.
+- `window`: opens the main window once the settings are read, hidden until its page has loaded. A script gives the page its saved theme, accent and motion setting before the first paint, so another theme never flashes at launch.
 - `commands`: the only Tauri command surface exposed to the frontend.
 
 ## Single instance
