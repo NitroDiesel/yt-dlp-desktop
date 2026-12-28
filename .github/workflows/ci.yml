@@ -56,7 +56,56 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri
 
+  # A pull request that only touches the frontend or docs can't change the Rust
+  # build. Anything not on this list, and any failure to read it, builds natively.
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      native: ${{ steps.scope.outputs.native }}
+    steps:
+      - name: Look for changes that can affect the native build
+        id: scope
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files
+        run: |
+          files="$(gh api --paginate "$FILES?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')"
+          test -n "$files"
+          unrelated='^(src/.*|docs/.*|[^/]+\.md|index\.html|package\.json|pnpm-lock\.yaml|eslint\.config\.js|vite\.config\.ts|tsconfig[^/]*\.json)$'
+          if grep -Evq "$unrelated" <<<"$files"; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Branch protection requires these four check names, and GitHub doesn't report
+  # them for a skipped matrix. Keep this matrix in step with the native job.
+  native-unaffected:
+    name: native (${{ matrix.os }}, ${{ matrix.target }})
+    needs: changes
+    if: needs.changes.outputs.native == 'false'
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: echo "Only frontend or documentation files changed. The native build is unaffected."
+
   native:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.native != 'false' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
