@@ -8,9 +8,9 @@ import {
   isRunning,
   isVideoInPlaylist,
   jobTitle,
+  removalSelection,
   removableFiles,
   visibleDownloads,
-  visiblePicks,
   type DownloadFilter,
 } from "../lib/jobs";
 import type {
@@ -173,6 +173,19 @@ function placeJob(queue: DownloadJob[], job: DownloadJob, first: boolean): Downl
   return first ? [newest, ...others] : [...others, newest];
 }
 
+/** Refill only the slots shared by the reply and the current queue. A job
+ * may have started, disappeared or arrived while the move was in flight. */
+function applyQueueOrder(queue: DownloadJob[], ids: string[]): DownloadJob[] {
+  const waiting = new Map<string, DownloadJob | undefined>();
+  for (const id of ids) waiting.set(id, undefined);
+  for (const job of queue) {
+    if (waiting.has(job.id)) waiting.set(job.id, job);
+  }
+  const ordered = [...waiting.values()].filter((job) => job !== undefined);
+  let next = 0;
+  return queue.map((job) => (waiting.has(job.id) ? ordered[next++] : job));
+}
+
 /** Runs a download action and shows why it failed above the status bar. */
 export async function attempt(failure: string, action: () => Promise<unknown>): Promise<void> {
   useAppStore.setState({ actionError: undefined });
@@ -184,6 +197,9 @@ export async function attempt(failure: string, action: () => Promise<unknown>): 
 }
 
 let hardwareRequest: Promise<void> | undefined;
+
+// Each move depends on the previous swap. Send them in click order.
+let pendingMove = Promise.resolve();
 
 /** A cancel still on its way, so it can't stop the analysis started after it. */
 let probeCancel: Promise<void> | undefined;
@@ -307,13 +323,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({ inspector: { kind: "job", id: jobId }, picked: [], pickAnchor: jobId });
       return;
     }
-    const { queue, history, filter, inspector, pickAnchor } = get();
-    const picked = visiblePicks(get());
+    const { queue, history, filter, inspector, pickAnchor, picked } = get();
     const order = visibleDownloads(queue, history, filter).map((job) => job.id);
     // Picking more rows starts from the row already open in Download details.
     const open = inspector?.kind === "job" && order.includes(inspector.id) ? inspector.id : undefined;
-    const current = new Set(picked.length > 0 ? picked : open ? [open] : []);
     if (mode === "toggle") {
+      const current = new Set(picked);
+      if (open && !order.some((id) => current.has(id))) current.add(open);
       if (current.has(jobId)) current.delete(jobId);
       else current.add(jobId);
       set({ inspector: null, picked: order.filter((id) => current.has(id)), pickAnchor: jobId });
@@ -449,9 +465,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   requestRemove: (jobIds) => {
     const { queue, history } = get();
-    const jobs = (Array.isArray(jobIds) ? jobIds : [jobIds])
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs } = removalSelection(queue, history, Array.isArray(jobIds) ? jobIds : [jobIds]);
     const removable = jobs.filter((job) => !isRunning(job.status));
     if (removable.length === 0) return;
     const ids = removable.map((job) => job.id);
@@ -462,25 +476,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   cancelRemove: () => set({ removing: undefined }),
   removeJobs: async (jobIds, deleteFiles = false) => {
     const { queue, history } = get();
-    const jobs = jobIds
-      .map((id) => findJob(queue, history, id))
-      .filter((job): job is DownloadJob => job !== undefined);
+    const { jobs, queued, recorded } = removalSelection(queue, history, jobIds);
     const leaving = jobs.filter((job) => !isRunning(job.status));
     const started = jobs.filter((job) => isRunning(job.status));
 
     const removeEntry = async (jobId: string) => {
       // The queue refuses a download that has just started, so it goes first.
-      if (queue.some((item) => item.id === jobId)) await appApi.removeQueueJob(jobId);
-      if (history.some((item) => item.id === jobId)) await appApi.removeHistory(jobId);
+      if (queued.has(jobId)) await appApi.removeQueueJob(jobId);
+      if (recorded.has(jobId)) await appApi.removeHistory(jobId);
     };
-    const failures: Array<{ id: string; reason: unknown }> = [];
+    const failures = new Map<string, unknown>();
     const removed = new Set<string>();
     const settle = async (jobId: string, work: () => Promise<void>) => {
       try {
         await work();
         removed.add(jobId);
       } catch (reason) {
-        failures.push({ id: jobId, reason });
+        failures.set(jobId, reason);
       }
     };
 
@@ -498,22 +510,21 @@ export const useAppStore = create<AppState>((set, get) => ({
           sharing.slice(0, -1).map((jobId) => settle(jobId, () => removeEntry(jobId))),
         );
         await settle(last, async () => {
-          const blocked = failures.find((failure) => sharing.includes(failure.id));
-          if (blocked) throw blocked.reason;
+          const blocked = sharing.find((id) => failures.has(id));
+          if (blocked !== undefined) throw failures.get(blocked);
           await appApi.trashJobOutput(last);
           await removeEntry(last);
         });
       }),
     ]);
 
-    const failed = failures.map((failure) => failure.id);
     set((state) => ({
       queue: state.queue.filter((job) => !removed.has(job.id)),
       history: state.history.filter((job) => !removed.has(job.id)),
       picked: state.picked.filter((id) => !removed.has(id)),
       removing:
-        state.removing && failures.length > 0
-          ? { jobIds: jobIds.filter((id) => failed.includes(id)), skipped: 0 }
+        state.removing && failures.size > 0
+          ? { jobIds: jobIds.filter((id) => failures.has(id)), skipped: 0 }
           : undefined,
       actionError:
         started.length === 0
@@ -526,9 +537,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? null
           : state.inspector,
     }));
-    if (failures.length === 1) throw failures[0].reason;
-    if (failures.length > 1)
-      throw `${failures.length} downloads couldn't be removed, so they stay in the list. ${String(failures[0].reason)}`;
+    const firstFailure = failures.values().next().value;
+    if (failures.size === 1) throw firstFailure;
+    if (failures.size > 1)
+      throw `${failures.size} downloads couldn't be removed, so they stay in the list. ${String(firstFailure)}`;
   },
   clearCompleted: async () => {
     await appApi.clearCompleted();
@@ -542,20 +554,13 @@ export const useAppStore = create<AppState>((set, get) => ({
           : state.inspector,
     }));
   },
-  reorder: async (jobId, direction) => {
-    const reordered = await appApi.reorderJob(jobId, direction);
-    // Take the order from the backend but keep the copies events have brought here,
-    // which are at least as new, and jobs added since.
-    set(({ queue }) => {
-      const known = new Map(queue.map((job) => [job.id, job]));
-      const listed = new Set(reordered.map((job) => job.id));
-      return {
-        queue: [
-          ...reordered.map((job) => known.get(job.id) ?? job),
-          ...queue.filter((job) => !listed.has(job.id)),
-        ],
-      };
+  reorder: (jobId, direction) => {
+    const move = pendingMove.then(async () => {
+      const ids = await appApi.reorderJob(jobId, direction);
+      set(({ queue }) => ({ queue: applyQueueOrder(queue, ids) }));
     });
+    pendingMove = move.catch(() => undefined);
+    return move;
   },
   setPaused: async (paused) => {
     await appApi.setQueuePaused(paused);
