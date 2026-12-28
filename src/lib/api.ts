@@ -8,6 +8,7 @@ import type {
   DownloadJob,
   DownloadRequest,
   MediaProbe,
+  RemovalResult,
 } from "../types/contracts";
 
 export const appApi = {
@@ -23,6 +24,9 @@ export const appApi = {
   retryJob: (jobId: string) => invoke<DownloadJob>("retry_job", { jobId }),
   removeQueueJob: (jobId: string) =>
     invoke<void>("remove_queue_job", { jobId }),
+  /** Takes up to 500 completed or waiting downloads off the list, never their files. */
+  removeUnstoppedJobs: (jobIds: string[]) =>
+    invoke<RemovalResult[]>("remove_unstopped_jobs", { jobIds }),
   clearCompleted: () => invoke<void>("clear_completed_jobs"),
   /** Moves a waiting job and returns waiting IDs in queue order. */
   reorderJob: (jobId: string, direction: "up" | "down") =>

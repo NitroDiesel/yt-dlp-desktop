@@ -547,6 +547,26 @@ pub struct DownloadJob<D = Vec<String>> {
 /// there is nothing to fetch. Writes and live events still require full jobs.
 pub type SnapshotJob = DownloadJob<Option<Vec<String>>>;
 
+/// What a batch removal did with one download.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalOutcome {
+    Removed,
+    /// It was already gone.
+    Missing,
+    Running,
+    /// Stopped, or in a state this version doesn't know: it has to be removed on
+    /// its own, which also cleans up partial files.
+    Kept,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalResult {
+    pub job_id: String,
+    pub outcome: RemovalOutcome,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {

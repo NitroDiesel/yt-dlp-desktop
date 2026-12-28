@@ -177,6 +177,12 @@ export interface DownloadJob {
   diagnostics: string[] | null;
 }
 
+/** What a batch removal did with one download; "kept" has to be removed on its own. */
+export interface RemovalResult {
+  jobId: string;
+  outcome: "removed" | "missing" | "running" | "kept";
+}
+
 /** Highlight color for primary buttons, progress, switches, and focus rings. */
 export type AccentColor = "blue" | "violet" | "pink" | "graphite";
 

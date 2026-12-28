@@ -6,6 +6,7 @@ import {
   findJob,
   hasDeletableFile,
   isRunning,
+  isStopped,
   isVideoInPlaylist,
   jobTitle,
   removalSelection,
@@ -23,6 +24,9 @@ import type {
   MediaProbe,
   HardwareAccelerationInfo,
 } from "../types/contracts";
+
+/** The most downloads the backend removes in one request. */
+const REMOVAL_BATCH = 500;
 
 export type Inspector = { kind: "job"; id: string } | null;
 export type SettingsSection =
@@ -545,11 +549,45 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     };
 
+    // Only downloads without partial files to clean up go together. The backend
+    // checks again, and an entry leaves the list only when its reply says so.
+    const together =
+      !deleteFiles && leaving.length > 1
+        ? [...new Set(leaving.filter((job) => !isStopped(job.status)).map((job) => job.id))]
+        : [];
+    const batched = new Set(together);
+    const removeTogether = async () => {
+      for (let start = 0; start < together.length; start += REMOVAL_BATCH) {
+        const ids = together.slice(start, start + REMOVAL_BATCH);
+        try {
+          const results = await appApi.removeUnstoppedJobs(ids);
+          const outcomes = new Map(results.map((result) => [result.jobId, result.outcome]));
+          await Promise.all(
+            ids.map((id) =>
+              settle(id, async () => {
+                const outcome = outcomes.get(id);
+                if (outcome === "removed" || outcome === "missing") return;
+                if (outcome === "running")
+                  throw "This download is running. Stop it before removing it";
+                if (outcome !== "kept") throw "The app didn't confirm this removal. Try again";
+                // It stopped meanwhile, so it may be in history by now as well.
+                await appApi.removeQueueJob(id);
+                await appApi.removeHistory(id);
+              }),
+            ),
+          );
+        } catch (reason) {
+          for (const id of ids) failures.set(id, reason);
+        }
+      }
+    };
+
     const files = deleteFiles ? removableFiles(leaving, queue, history).files : [];
     const withFile = new Set(files.flat());
     await Promise.all([
+      removeTogether(),
       ...leaving
-        .filter((job) => !withFile.has(job.id))
+        .filter((job) => !withFile.has(job.id) && !batched.has(job.id))
         .map((job) => settle(job.id, () => removeEntry(job.id))),
       // The backend keeps a file while another entry uses it, so entries sharing one
       // go first and the last of them takes the file along.

@@ -71,6 +71,7 @@ pub fn run() {
             commands::cancel_job,
             commands::retry_job,
             commands::remove_queue_job,
+            commands::remove_unstopped_jobs,
             commands::clear_completed_jobs,
             commands::reorder_job,
             commands::set_queue_paused,
