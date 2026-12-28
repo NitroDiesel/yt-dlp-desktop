@@ -1,4 +1,4 @@
-<div align="center">
+<div align="center"> 
 
 <img src="src-tauri/icons/app-icon.svg" width="72" height="72" alt="" />
 
