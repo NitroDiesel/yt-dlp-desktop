@@ -23,6 +23,8 @@ const NO_CHECKS_MS = 2 * 60_000;
 /** Workflows start separately, so a commit counts as done only this long after its last job. */
 const SETTLE_MS = 30_000;
 
+/** The exit code gh documents for a command that needs a login. */
+const GH_NEEDS_LOGIN = 4;
 const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 /** A release needs every one of these jobs to have succeeded on main. CI also has jobs that only pull requests run. */
 const REQUIRED = { CI: ["frontend", "security", "native"], "Package smoke": ["package"] };
@@ -51,10 +53,12 @@ export function readCommits(targets, repository) {
 
 /**
  * A version tag names a commit whose other workflows are long done, so only its
- * Release run counts.
+ * Release run counts. On main, dependency update runs land on the same commit and
+ * say nothing about it.
  */
-function workflowOf(target) {
-  return /^v\d+\.\d+\.\d+$/.test(target) ? "Release" : undefined;
+function workflowsOf(target) {
+  if (target === "main") return Object.keys(REQUIRED);
+  return /^v\d+\.\d+\.\d+$/.test(target) ? ["Release"] : undefined;
 }
 
 /**
@@ -62,11 +66,11 @@ function workflowOf(target) {
  * never got a runner. GitHub cancels those with an annotation that a job cancelled by a person lacks.
  */
 export function judge(commit, target, now = Date.now()) {
-  const workflow = workflowOf(target);
+  const workflows = workflowsOf(target);
   // Apps outside Actions, such as review bots, can stay pending forever.
   const checks = (commit.statusCheckRollup?.contexts.nodes ?? []).filter((check) => {
     const run = check.checkSuite?.workflowRun;
-    return run && (!workflow || run.workflow.name === workflow);
+    return run && (!workflows || workflows.includes(run.workflow.name));
   });
   const runs = new Map();
   for (const check of checks) {
@@ -161,6 +165,10 @@ export async function main(args) {
     try {
       commits = await load(targets, deadline);
     } catch (error) {
+      if (error.code === GH_NEEDS_LOGIN) {
+        console.error("GitHub CLI isn't signed in. Run `gh auth login`, then try again.");
+        return 2;
+      }
       if (once) throw error;
       console.log(`GitHub did not answer, trying again: ${String(error.message).split("\n")[0]}`);
       await pause();
