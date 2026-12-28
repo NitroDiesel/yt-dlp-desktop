@@ -116,6 +116,7 @@ export function filterFor(status: JobStatus): Exclude<DownloadFilter, "all"> {
 export function mergeDownloads(
   queue: DownloadJob[],
   history: DownloadJob[],
+  filter: Exclude<DownloadFilter, "downloading"> = "all",
 ): DownloadJob[] {
   const inProgress: DownloadJob[] = [];
   const finished = new Map<string, DownloadJob>();
@@ -128,10 +129,15 @@ export function mergeDownloads(
     if (!finished.has(job.id) && !inProgressIds.has(job.id))
       finished.set(job.id, job);
   }
-  const done = [...finished.values()].sort((a, b) =>
+  // Filter after resolving duplicates so a stale history entry can't reappear.
+  // A progress tick in Stopped shouldn't sort thousands of completed jobs.
+  const done = [...finished.values()].filter(
+    (job) => filter === "all" || filterFor(job.status) === filter,
+  );
+  done.sort((a, b) =>
     (b.finishedAt ?? b.createdAt).localeCompare(a.finishedAt ?? a.createdAt),
   );
-  return [...inProgress, ...done];
+  return filter === "all" ? [...inProgress, ...done] : done;
 }
 
 /** The rows a sidebar filter shows, in table order. */
@@ -144,8 +150,7 @@ export function visibleDownloads(
   // need the live queue in its existing order, without a history sort.
   if (filter === "downloading")
     return queue.filter((job) => filterFor(job.status) === "downloading");
-  const all = mergeDownloads(queue, history);
-  return filter === "all" ? all : all.filter((job) => filterFor(job.status) === filter);
+  return mergeDownloads(queue, history, filter);
 }
 
 /**
