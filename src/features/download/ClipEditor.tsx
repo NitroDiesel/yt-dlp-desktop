@@ -69,6 +69,7 @@ function ClipPreview({
     const video = videoRef.current;
     if (!video || video.readyState === 0) return;
     if (end !== previous.end && start === previous.start) {
+      setPlaying(false);
       video.pause();
       seek(end);
     } else if (start !== previous.start) {
@@ -86,7 +87,7 @@ function ClipPreview({
       const video = videoRef.current;
       if (!video) return;
       const { start: from, end: to } = bounds.current;
-      if (video.currentTime >= to || video.currentTime < from - 0.25) video.currentTime = from;
+      if (!video.paused && !video.seeking && video.currentTime >= to) video.currentTime = from;
       showTime(video.currentTime);
       frame = requestAnimationFrame(tick);
     };
@@ -115,6 +116,10 @@ function ClipPreview({
     if (!video.paused) return video.pause();
     const { start: from, end: to } = bounds.current;
     if (video.currentTime < from || video.currentTime >= to) seek(from);
+    play(video);
+  }
+
+  function play(video: HTMLVideoElement) {
     void video.play().catch((error: unknown) => {
       // Pausing before enough has loaded rejects play(); the site is not at fault.
       if (!(error instanceof DOMException && error.name === "AbortError")) setFailed(true);
@@ -134,9 +139,31 @@ function ClipPreview({
         playsInline
         aria-label="Clip preview"
         onClick={toggle}
-        onLoadedMetadata={() => seek(bounds.current.start)}
+        onLoadedMetadata={({ currentTarget }) => {
+          if (currentTarget.duration <= bounds.current.start) {
+            currentTarget.pause();
+            setFailed(true);
+          } else {
+            seek(bounds.current.start);
+          }
+        }}
         onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
+        onPause={({ currentTarget }) => {
+          // At the end of the source, pause fires just before ended.
+          if (!currentTarget.ended) setPlaying(false);
+        }}
+        onEnded={({ currentTarget }) => {
+          if (!playing) return;
+          seek(bounds.current.start);
+          play(currentTarget);
+        }}
+        onSeeked={({ currentTarget }) => {
+          // A server without range support can send every seek back to zero.
+          if (!currentTarget.seeking && currentTarget.currentTime < bounds.current.start - 0.25) {
+            currentTarget.pause();
+            setFailed(true);
+          }
+        }}
         onError={() => setFailed(true)}
       />
       <button
