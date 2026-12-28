@@ -80,7 +80,7 @@ describe("SettingsView", () => {
       within(screen.getByRole("navigation", { name: "Settings sections" })).getByRole("button", { name }),
     );
 
-  it("keeps bundled tools ready without asking the user to choose them", async () => {
+  it("shows bundled tool readiness and reveals overrides on demand", async () => {
     const user = userEvent.setup();
     render(<SettingsView />);
     await openSection(user, "Download engine");
@@ -90,9 +90,6 @@ describe("SettingsView", () => {
         "The bundled tool is ready. Its version response took longer than expected.",
       ),
     ).toBeVisible();
-    expect(
-      screen.queryByRole("button", { name: /^Choose$/ }),
-    ).not.toBeInTheDocument();
     const replacementButtons = screen.getAllByRole("button", {
       name: "Select replacement",
     });

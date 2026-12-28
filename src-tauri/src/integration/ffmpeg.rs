@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn detects_encoder_names_as_fields_not_substrings() {
-        let fixture = " V....D h264_nvenc NVIDIA NVENC H.264 encoder\n V....D hevc_nvenc encoder\n V....D h264_amf AMD AMF H.264 encoder";
+        let fixture = " V....D h264_nvenc NVIDIA NVENC H.264 encoder\n V....D hevc_nvenc encoder\n V....D h264_amf AMD AMF H.264 encoder\n V....D av1_nvenc_extra encoder";
         assert!(encoder_line_present(fixture, "h264_nvenc"));
         assert!(encoder_line_present(fixture, "hevc_nvenc"));
         assert!(encoder_line_present(fixture, "h264_amf"));
