@@ -393,11 +393,16 @@ mod tests {
     }
 
     /// On Windows both tools need FFmpeg's DLLs beside them. The build script puts
-    /// the bundled files next to the app, one folder above the test executable.
+    /// the bundled files next to the app, in a folder above the test executable.
+    /// How far above depends on the Cargo version.
     #[tokio::test]
     async fn bundled_and_custom_ffmpeg_start_from_their_own_folder() {
         let executable = std::env::current_exe().unwrap();
-        let bundled = executable.parent().unwrap().parent().unwrap();
+        let bundled = executable
+            .ancestors()
+            .skip(1)
+            .find(|folder| folder.join(executable_name("ffmpeg")).is_file())
+            .unwrap();
         let root = tempfile::tempdir_in(bundled).unwrap();
         let custom = root.path().join("custom FFmpeg é");
         std::fs::create_dir(&custom).unwrap();
