@@ -1,6 +1,7 @@
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, MutexGuard},
 };
 
@@ -21,6 +22,7 @@ use crate::{
 
 use super::{
     args::DownloadPlan,
+    clip::{ClipCut, Cut, OwnedFolder, cut},
     parser::{ProtocolEvent, parse_protocol_line},
     probe::redact,
     staging::StagingFolder,
@@ -77,16 +79,138 @@ pub async fn run_download(
         }
         _ => None,
     };
-    let mut command = Command::new(executable);
-    if let Some(folder) = staging
+    let folder = staging
         .as_ref()
         .map(StagingFolder::path)
-        .or(plan.destination.as_deref())
-    {
+        .or(plan.destination.as_deref());
+    let status = match (&plan.clip, folder) {
+        (Some(clip), Some(folder)) => {
+            match copy_and_cut(executable, folder, &plan.args, clip, &cancel, &log).await? {
+                ClipResult::Finished(status) => status,
+                ClipResult::StartOver => {
+                    log.lock().outputs.clear();
+                    let args = &clip.fallback_args;
+                    run_engine(executable, Some(folder), args, &cancel, &log).await?
+                }
+            }
+        }
+        _ => run_engine(executable, folder, &plan.args, &cancel, &log).await?,
+    };
+
+    let Some(status) = status else {
+        if let Some(folder) = &staging {
+            folder.remove_if_empty().await;
+        }
+        return Ok(log.outcome(true, None));
+    };
+    let reported = log.lock().outputs.clone();
+    let complete = status.success()
+        || (plan.max_downloads
+            && status.code() == Some(MAX_DOWNLOADS_REACHED)
+            && !reported.is_empty());
+    let mut error = (!complete).then(|| classify_error(&log.lock().diagnostics));
+    if let Some(folder) = &staging {
+        if complete || !reported.is_empty() {
+            match folder.publish(&reported, complete).await {
+                Ok(Some(path)) => log.published(path),
+                Ok(None) => {}
+                Err(problem) => {
+                    log.diagnostic(&format!(
+                        "The finished download could not be moved into the destination: {problem}"
+                    ));
+                    error = Some(file_error_category(&problem));
+                }
+            }
+        } else {
+            folder.remove_if_empty().await;
+        }
+    }
+    Ok(log.outcome(false, error))
+}
+
+enum ClipResult {
+    /// The exact clip is in the job's folder, the download failed, or (`None`)
+    /// it was cancelled.
+    Finished(Option<ExitStatus>),
+    /// Download the clip again and let yt-dlp cut it.
+    StartOver,
+}
+
+/// Lets yt-dlp copy the section into a folder of its own and makes it exact. The
+/// job's folder receives it only then.
+async fn copy_and_cut(
+    executable: &Path,
+    job_folder: &Path,
+    args: &[OsString],
+    clip: &ClipCut,
+    cancel: &CancellationToken,
+    log: &Arc<Log>,
+) -> AppResult<ClipResult> {
+    let start_over = |error: std::io::Error| {
+        log.diagnostic(&format!(
+            "The clip could not be cut after the download, so yt-dlp cuts it: {error}"
+        ));
+        Ok(ClipResult::StartOver)
+    };
+    let folder = match OwnedFolder::for_copy(job_folder).await {
+        Ok(folder) => folder,
+        Err(error) => return start_over(error),
+    };
+    let Some(status) = run_engine(executable, Some(folder.path()), args, cancel, log).await? else {
+        return Ok(ClipResult::Finished(None));
+    };
+    let files = std::mem::take(&mut log.lock().outputs);
+    if !status.success() {
+        // FFmpeg, which downloads clips, can fail to copy what it can encode.
+        let copying = log.lock().diagnostics.iter().any(|line| {
+            [
+                "ffmpeg exited with code",
+                "unable to open",
+                "Postprocessing:",
+            ]
+            .iter()
+            .any(|text| line.contains(text))
+        });
+        return Ok(if copying {
+            ClipResult::StartOver
+        } else {
+            ClipResult::Finished(Some(status))
+        });
+    }
+    let _ = log
+        .events
+        .send(RunnerEvent::PostProcess("Cutting the clip".into()));
+    for file in &files {
+        match cut(Path::new(file), clip, cancel).await {
+            Ok(Cut::Joined) => {}
+            Ok(Cut::Encoded(reason)) => {
+                log.diagnostic(&format!("The whole clip was encoded again: {reason}"));
+            }
+            Ok(Cut::Cancelled) => return Ok(ClipResult::Finished(None)),
+            Err(error) => return start_over(error),
+        }
+    }
+    match folder.hand_over(job_folder, &files).await {
+        Ok(outputs) => log.lock().outputs = outputs,
+        Err(error) => return start_over(error),
+    }
+    Ok(ClipResult::Finished(Some(status)))
+}
+
+/// Runs yt-dlp to the end; `None` when cancelled.
+async fn run_engine(
+    executable: &Path,
+    folder: Option<&Path>,
+    args: &[OsString],
+    cancel: &CancellationToken,
+    log: &Arc<Log>,
+) -> AppResult<Option<ExitStatus>> {
+    let mut command = Command::new(executable);
+    if let Some(folder) = folder {
         command.arg("-P").arg(folder);
     }
     command
-        .args(plan.args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -124,36 +248,7 @@ pub async fn run_download(
     };
     drain(pid, stdout_task).await;
     drain(pid, stderr_task).await;
-
-    let Some(status) = status else {
-        if let Some(folder) = &staging {
-            folder.remove_if_empty().await;
-        }
-        return Ok(log.outcome(true, None));
-    };
-    let reported = log.lock().outputs.clone();
-    let complete = status.success()
-        || (plan.max_downloads
-            && status.code() == Some(MAX_DOWNLOADS_REACHED)
-            && !reported.is_empty());
-    let mut error = (!complete).then(|| classify_error(&log.lock().diagnostics));
-    if let Some(folder) = &staging {
-        if complete || !reported.is_empty() {
-            match folder.publish(&reported, complete).await {
-                Ok(Some(path)) => log.published(path),
-                Ok(None) => {}
-                Err(problem) => {
-                    log.diagnostic(&format!(
-                        "The finished download could not be moved into the destination: {problem}"
-                    ));
-                    error = Some(file_error_category(&problem));
-                }
-            }
-        } else {
-            folder.remove_if_empty().await;
-        }
-    }
-    Ok(log.outcome(false, error))
+    Ok(status)
 }
 
 /// What the child reported so far, shared by the stdout and stderr readers.

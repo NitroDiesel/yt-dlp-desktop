@@ -42,6 +42,17 @@ Application service ───── Queue scheduler
 7. Optional GPU conversion re-checks the driver, automatically selects a working NVENC or AMF encoder for the requested codec, and writes a unique temporary MKV beside the source. The main video is encoded; audio, subtitles, cover images, and attachments are copied, except that MP4 text subtitles become SRT, data streams are dropped (Matroska can't hold either), and 10-bit video is reduced to 8 bits for H.264. The output takes the first free name and never replaces a file. The source is removed only after the GPU output is finalized and only if this job downloaded it; if it can't be deleted, the job still completes with a warning in its details. Failures and cancellation preserve the source and remove the temporary file.
 8. Output paths are accepted only from successful child-process output, persisted, and used for open, reveal, and delete actions.
 
+### Exact clips
+
+yt-dlp's exact cut (`--force-keyframes-at-cuts`) encodes the whole clip again on the CPU with the container's default codec, so an AV1 source became VP9 in WebM or H.264 in MP4. The app takes a shorter way when it can:
+
+1. yt-dlp copies the section, which then starts at the keyframe before the clip. `-copyts -start_at_zero` keeps the times of the full video, and `-copyts` in yt-dlp's later FFmpeg steps stops them from being reset. The runner needs those times to find the exact start.
+2. For 8-bit 4:2:0 VP9 and AV1, `clip::cut` encodes only the frames before the first keyframe inside the clip, in the same codec, and copies every later frame and the audio unchanged. It then counts the frames of the joined file. Audio starts at the first packet at or after the cut, at most about 20 ms later, and stays in sync.
+3. Other formats, such as H.264, whose decoder settings can't change inside an MP4, are encoded in full from the copied section, as yt-dlp does. The same happens if joining fails. Encoding then starts only after the download, so on a slow connection such a clip takes longer than yt-dlp's own cut, which does both at once.
+4. If the section can't be copied or cut at all, yt-dlp runs again with its own exact cut.
+
+yt-dlp copies the section into a new `.clip-<random>` folder inside the job's folder, and only the finished exact clip moves up. A retry, and yt-dlp's own cut, therefore never find the inexact section under the final name. The folder is deleted however the attempt ends; one left by a crash is deleted by the next attempt. yt-dlp makes the exact cut itself for audio-only downloads, a chosen MP4 container (whose exact clips stay H.264 and AAC for compatibility), a preference for H.264, expert arguments, and options that need the finished clip: embedded subtitles or thumbnails, splitting or removing chapters, removing sponsor segments, and recording a live stream from its start.
+
 ### Output files
 
 A new job never reuses, changes, or replaces a file it didn't create, unless **Replace a file that already exists** is on. yt-dlp alone can't guarantee that: it accepts an existing file with the right name as the finished download, post-processes it in place, and deletes it as the source of an audio conversion.

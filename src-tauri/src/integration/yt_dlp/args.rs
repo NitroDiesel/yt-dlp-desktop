@@ -7,13 +7,13 @@ use url::Url;
 
 use crate::{
     domain::{
-        AppSettings, AudioFormat, AudioQuality, DownloadRequest, IpVersion, MediaMode,
-        PlaylistOrder, SponsorBlockMode,
+        AppSettings, AudioFormat, AudioQuality, CodecPreference, DownloadRequest, IpVersion,
+        MediaMode, PlaylistOrder, SponsorBlockMode, VideoContainer,
     },
     error::{AppError, AppResult},
 };
 
-use super::staging::StagingOptions;
+use super::{clip::ClipCut, staging::StagingOptions};
 
 const MANAGED_FLAGS: &[&str] = &[
     "--ignore-config",
@@ -549,6 +549,8 @@ pub struct DownloadPlan {
     pub staging: Option<StagingOptions>,
     /// `--max-downloads` is set, so stopping at the limit is a success.
     pub max_downloads: bool,
+    /// Set when the arguments copy the section and the runner makes it exact.
+    pub clip: Option<ClipCut>,
 }
 
 impl From<Vec<OsString>> for DownloadPlan {
@@ -564,17 +566,78 @@ pub fn build_download_args(
     request: &DownloadRequest,
     settings: &AppSettings,
 ) -> AppResult<DownloadPlan> {
+    let mut args = download_args(request, settings)?;
+    let mut clip_cut = None;
+    if let (Some(clip), Some(ffmpeg)) = (&request.options.clip, &settings.ffmpeg_path)
+        && can_join_clip(&request.options)
+    {
+        let copied = download_args_with(request, settings, COPIED_CUT)?;
+        clip_cut = Some(ClipCut {
+            ffmpeg: ffmpeg.into(),
+            start: clip.start_seconds,
+            end: clip.start_seconds + clip.duration_seconds,
+            fallback_args: std::mem::replace(&mut args, copied),
+        });
+    }
     Ok(DownloadPlan {
-        args: download_args(request, settings)?,
+        args,
         destination: Some(PathBuf::from(&request.destination)),
         // Playlists download straight into the destination: skipping items that
         // are already there is what lets a retry or a repeat run continue.
         staging: (!request.is_playlist).then(|| StagingOptions::new(request)),
         max_downloads: request.options.max_downloads.is_some(),
+        clip: clip_cut,
     })
 }
 
+/// yt-dlp's own exact cut, which encodes the whole clip.
+const EXACT_CUT: &[&str] = &["--force-keyframes-at-cuts"];
+
+/// Copies the section from the keyframe before it for `clip::cut`, with the
+/// times of the full video. yt-dlp's later steps would otherwise move the first
+/// timestamp back to zero.
+const COPIED_CUT: &[&str] = &[
+    "--downloader-args",
+    "ffmpeg_o:-copyts -start_at_zero",
+    "--postprocessor-args",
+    "Metadata+ffmpeg_i:-copyts",
+    "--postprocessor-args",
+    "VideoRemuxer+ffmpeg_i:-copyts",
+    "--postprocessor-args",
+    "FixupStretched+ffmpeg_i:-copyts",
+];
+
+/// Whether the app may finish an exact clip itself instead of yt-dlp encoding
+/// all of it. Not with options that work on the finished clip or add streams
+/// to it, and not for a chosen MP4, whose exact clips are H.264 and AAC, or for
+/// H.264, which can't be joined: yt-dlp encodes it while it downloads.
+fn can_join_clip(options: &crate::domain::DownloadOptions) -> bool {
+    options.clip.as_ref().is_some_and(|clip| clip.precise)
+        && options.mode != MediaMode::Audio
+        && options.container != Some(VideoContainer::Mp4)
+        && options.codec_preference != Some(CodecPreference::H264)
+        && !options.embed_subtitles
+        && !options.embed_thumbnail
+        && !options.split_chapters
+        && !options.live_from_start
+        && options.max_downloads.is_none()
+        && options.remove_chapters.is_none()
+        && options
+            .sponsorblock
+            .as_ref()
+            .is_none_or(|sponsorblock| sponsorblock.mode != SponsorBlockMode::Remove)
+        && options.custom_arguments.is_empty()
+}
+
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
+    download_args_with(request, settings, EXACT_CUT)
+}
+
+fn download_args_with(
+    request: &DownloadRequest,
+    settings: &AppSettings,
+    precise_clip: &[&str],
+) -> AppResult<Vec<OsString>> {
     validate_request(request)?;
     let options = &request.options;
     let event = "__YTDLP_GUI__";
@@ -649,7 +712,7 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
             .into(),
         ]);
         if clip.precise {
-            args.push("--force-keyframes-at-cuts".into());
+            args.extend(precise_clip.iter().map(OsString::from));
         }
     }
 
@@ -1028,6 +1091,50 @@ mod tests {
             args.iter()
                 .any(|argument| argument == "--force-keyframes-at-cuts")
         );
+    }
+
+    #[test]
+    fn copies_a_precise_clip_unless_an_option_needs_the_finished_file() {
+        let mut value = request();
+        value.options.mode = MediaMode::Custom;
+        value.options.custom_format = Some(EXACT_CUT[0].into());
+        value.options.subtitle_languages = vec![EXACT_CUT[0].into()];
+        value.options.clip = Some(crate::domain::ClipOptions {
+            start_seconds: 12.5,
+            duration_seconds: 18.25,
+            precise: true,
+        });
+        let settings = AppSettings {
+            ffmpeg_path: Some("ffmpeg".into()),
+            ..AppSettings::default()
+        };
+        let plan = build_download_args(&value, &settings).unwrap();
+        let clip = plan.clip.unwrap();
+        assert_eq!((clip.start, clip.end), (12.5, 30.75));
+        let count = |args: &[OsString]| args.iter().filter(|value| *value == EXACT_CUT[0]).count();
+        // Only the option is swapped, not the same text in the user's own values.
+        assert_eq!((count(&plan.args), count(&clip.fallback_args)), (2, 3));
+        assert_eq!(
+            clip.fallback_args,
+            download_args(&value, &settings).unwrap()
+        );
+
+        let changes: [fn(&mut crate::domain::DownloadOptions); 7] = [
+            |options| options.clip.as_mut().unwrap().precise = false,
+            |options| options.mode = MediaMode::Audio,
+            |options| options.container = Some(VideoContainer::Mp4),
+            |options| options.codec_preference = Some(CodecPreference::H264),
+            |options| options.embed_thumbnail = true,
+            |options| options.split_chapters = true,
+            |options| options.custom_arguments = vec!["--no-part".into()],
+        ];
+        for change in changes {
+            let mut value = value.clone();
+            change(&mut value.options);
+            let plan = build_download_args(&value, &settings).unwrap();
+            assert!(plan.clip.is_none());
+            assert_eq!(plan.args, download_args(&value, &settings).unwrap());
+        }
     }
 
     #[test]

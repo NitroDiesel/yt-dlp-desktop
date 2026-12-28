@@ -1,4 +1,5 @@
 mod args;
+mod clip;
 mod parser;
 mod probe;
 mod runner;

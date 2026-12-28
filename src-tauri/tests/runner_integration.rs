@@ -11,7 +11,7 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
-    domain::{AppSettings, DownloadOptions, DownloadRequest, MediaMode},
+    domain::{AppSettings, ClipOptions, DownloadOptions, DownloadRequest, MediaMode},
     integration::{
         dependencies::DependencyManager,
         yt_dlp::{DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download},
@@ -317,4 +317,215 @@ async fn the_bundled_engine_reports_progress_and_keeps_existing_files() {
     let (outcome, _) = run(&engine, plan).await;
     assert!(outcome.error.is_none(), "{:?}", outcome.diagnostics);
     assert!(!outcome.output_created);
+}
+
+fn bundled_tool(tool: &str) -> Option<PathBuf> {
+    let engine = bundled_engine()?;
+    let name = engine.file_name()?.to_str()?.replacen("yt-dlp", tool, 1);
+    Some(engine.with_file_name(name)).filter(|path| path.exists())
+}
+
+/// Serves one file with the range requests FFmpeg needs for seeking.
+fn serve_file(name: &str, body: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = std::sync::Arc::new(body);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut head, mut from) = (false, 0);
+                let mut line = String::new();
+                while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                    head |= line.starts_with("HEAD");
+                    if let Some(range) = line.to_lowercase().strip_prefix("range: bytes=") {
+                        from = range.split('-').next().unwrap().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let (length, last) = (body.len() - from, body.len() - 1);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Type: video/webm\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {from}-{last}/{}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if !head {
+                    let _ = stream.write_all(&body[from..]);
+                }
+            });
+        }
+    });
+    format!("http://{address}/{name}")
+}
+
+fn ffmpeg(tool: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new(tool)
+        .args(["-hide_banner", "-nostdin"])
+        .args(args)
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    String::from_utf8(output.stdout).unwrap() + &log
+}
+
+/// Size and checksum of every video packet. Checks that the first one starts
+/// the file: the source has a frame exactly at the clip's start.
+fn video_packets(tool: &Path, file: &Path) -> Vec<String> {
+    let file = file.to_str().unwrap();
+    let listing = ffmpeg(
+        tool,
+        &[
+            "-i", file, "-map", "0:v", "-c", "copy", "-f", "framecrc", "-",
+        ],
+    );
+    let packets = listing
+        .lines()
+        .filter(|line| line.starts_with("0,"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        packets[0].split(',').nth(2).unwrap().trim(),
+        "0",
+        "{listing}"
+    );
+    packets
+        .iter()
+        .map(|line| line.split(',').skip(4).take(2).collect())
+        .collect()
+}
+
+/// Two seconds of 30 fps video from 2.5 s, with a keyframe every second.
+async fn exact_clip(encoder: &[&str], name: &str) -> Option<(Vec<String>, Vec<String>, String)> {
+    let (engine, tool) = (bundled_engine()?, bundled_tool("ffmpeg")?);
+    let folder = tempfile::tempdir().unwrap();
+    let source = folder.path().join(name);
+    let mut args = vec!["-f", "lavfi", "-i", "testsrc2=s=320x180:r=30:d=6"];
+    args.extend([
+        "-f", "lavfi", "-i", "sine=d=6", "-pix_fmt", "yuv420p", "-g", "30",
+    ]);
+    args.extend(encoder);
+    args.push(source.to_str().unwrap());
+    ffmpeg(&tool, &args);
+
+    let destination = folder.path().join("downloads");
+    std::fs::create_dir(&destination).unwrap();
+    let url = serve_file(name, std::fs::read(&source).unwrap());
+    let mut value = request(&destination, &url, false);
+    value.options.embed_metadata = true;
+    value.options.clip = Some(ClipOptions {
+        start_seconds: 2.5,
+        duration_seconds: 2.0,
+        precise: true,
+    });
+    let settings = AppSettings {
+        ffmpeg_path: Some(tool.to_string_lossy().into_owned()),
+        ..AppSettings::default()
+    };
+    let plan = build_download_args(&value, &settings).unwrap();
+    let (outcome, _) = run(&engine, plan).await;
+    assert!(outcome.error.is_none(), "{:?}", outcome.diagnostics);
+    let output = PathBuf::from(outcome.output_path.unwrap());
+    // Nothing but the clip is left, the working folder included.
+    assert_eq!(files_in(&destination).len(), 1);
+    assert_eq!(output.parent(), Some(destination.as_path()));
+    Some((
+        video_packets(&tool, &source),
+        video_packets(&tool, &output),
+        outcome.diagnostics.join("\n"),
+    ))
+}
+
+#[tokio::test]
+async fn an_exact_vp9_clip_encodes_only_the_frames_before_a_keyframe() {
+    let encoder = [
+        "-c:v",
+        "libvpx-vp9",
+        "-deadline",
+        "realtime",
+        "-cpu-used",
+        "8",
+    ];
+    let Some((source, clip, log)) = exact_clip(&encoder, "video.webm").await else {
+        return;
+    };
+    assert_eq!(clip.len(), 60, "{log}");
+    assert_ne!(clip[..15], source[75..90]);
+    assert_eq!(clip[15..], source[90..135], "{log}");
+}
+
+#[tokio::test]
+async fn an_exact_h264_clip_is_encoded_in_full() {
+    let encoder = ["-c:v", "libx264", "-preset", "ultrafast"];
+    let Some((_, clip, log)) = exact_clip(&encoder, "video.mp4").await else {
+        return;
+    };
+    assert_eq!(clip.len(), 60);
+    assert!(log.contains("The whole clip was encoded again"), "{log}");
+}
+
+/// Without a working FFmpeg the copied section can't be cut, so yt-dlp runs
+/// again with its own exact cut.
+#[tokio::test]
+async fn a_clip_that_cannot_be_cut_is_downloaded_the_usual_way() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut value = request(folder.path(), "https://example.test/clip", false);
+    value.options.clip = Some(ClipOptions {
+        start_seconds: 1.0,
+        duration_seconds: 2.0,
+        precise: true,
+    });
+    let settings = AppSettings {
+        ffmpeg_path: Some(folder.path().join("missing").to_string_lossy().into_owned()),
+        ..AppSettings::default()
+    };
+    let plan = build_download_args(&value, &settings).unwrap();
+    // A section that isn't exact yet, left when the app ended during an attempt.
+    let key = &plan.staging.as_ref().unwrap().key;
+    let interrupted = folder
+        .path()
+        .join(format!(".yt-dlp-desktop-{key}/.clip-0123abcd"));
+    std::fs::create_dir_all(&interrupted).unwrap();
+    std::fs::write(interrupted.join("fixture.webm"), "not exact").unwrap();
+
+    let (outcome, events) = run(&fake_engine(), plan).await;
+    assert!(outcome.error.is_none(), "{:?}", outcome.diagnostics);
+    assert_eq!(files_in(folder.path()), ["fixture.webm"]);
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("fixture.webm")).unwrap(),
+        value.url
+    );
+    let starts = events.iter().filter(
+        |event| matches!(event, RunnerEvent::PostProcess(stage) if stage == "Merging video and audio"),
+    );
+    assert_eq!(starts.count(), 2);
+}
+
+#[tokio::test]
+async fn cancelling_a_clip_leaves_nothing_behind() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut value = request(folder.path(), "https://example.test/cancel", false);
+    value.options.clip = Some(ClipOptions {
+        start_seconds: 1.0,
+        duration_seconds: 2.0,
+        precise: true,
+    });
+    let settings = AppSettings {
+        ffmpeg_path: Some("ffmpeg".into()),
+        ..AppSettings::default()
+    };
+    let plan = build_download_args(&value, &settings).unwrap();
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        cancel.cancel();
+    });
+    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let outcome = run_download(&fake_engine(), plan, token, sender)
+        .await
+        .unwrap();
+    assert!(outcome.cancelled);
+    assert!(files_in(folder.path()).is_empty());
 }
