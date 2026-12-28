@@ -73,7 +73,7 @@ Everything needed for downloading is included. Custom tool paths in **Settings â
 Prerequisites for contributors:
 
 - Rust stable
-- Node.js 22.13 or newer and pnpm 11
+- Node.js 22.22.2 or newer (24.15 or newer on Node 24) and pnpm 11
 - The [Tauri 2 platform prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ```powershell
