@@ -8,6 +8,8 @@ Releases are numbered from 1.0.0 (v0.1.0 to v0.1.14 came before and stay as publ
 
 Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in `packaging/components.json`. Updating any component requires reviewing its release notes and license notices, independently calculating every asset hash, preserving a durable corresponding-source path, running the fake-process integration suite, and completing installation/download/cancellation smoke tests on each platform.
 
+Pull requests build and test on Windows and Linux only, because GitHub's Mac runners can take over ten minutes to start. Their two Mac checks report success without building. CI builds and tests both Mac architectures on `main` after each merge, and the Release workflow refuses a tag whose commit didn't pass it. To test a Mac-sensitive change before merging, run the `CI` workflow on its branch from the Actions tab.
+
 ## Local verification
 
 ```powershell
