@@ -79,7 +79,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf dbus
       # Unix sidecar preparation reads the manifest with Node. Cargo doesn't
       # invoke the frontend build or need node_modules.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -113,3 +113,7 @@ jobs:
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-targets --all-features
+      # The single-instance lock is a name on the D-Bus session bus, so this test gets its own bus.
+      - name: Test single instance on Linux
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --target '${{ matrix.target }}' --all-features --test single_instance -- --ignored
