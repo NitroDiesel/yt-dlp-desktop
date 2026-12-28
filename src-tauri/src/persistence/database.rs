@@ -206,7 +206,8 @@ impl Database {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(DELETE_UNLISTED)
+        sqlx::query(DELETE_UNLISTED_JOB)
+            .bind(id)
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -239,7 +240,8 @@ impl Database {
             .bind(id)
             .execute(&mut *transaction)
             .await?;
-        sqlx::query(DELETE_UNLISTED)
+        sqlx::query(DELETE_UNLISTED_JOB)
+            .bind(id)
             .execute(&mut *transaction)
             .await?;
         transaction.commit().await?;
@@ -289,12 +291,19 @@ const DELETE_UNLISTED: &str = "DELETE FROM jobs WHERE in_queue=0 AND NOT EXISTS 
 
 const INSERT_FIRST: &str = concat!(
     "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
-    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MIN(queue_position), 1) - 1 FROM jobs WHERE in_queue=1),1)"
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MIN(queue_position), 1) - 1 FROM jobs),1)"
 );
 const INSERT_LAST: &str = concat!(
     "INSERT INTO jobs(id,request_json,title,status,progress_json,created_at,started_at,finished_at,output_path,error_category,error_message,diagnostics_json,queue_position,in_queue) ",
-    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(queue_position), -1) + 1 FROM jobs WHERE in_queue=1),1)"
+    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,(SELECT COALESCE(MAX(queue_position), -1) + 1 FROM jobs),1)"
 );
+
+// The two inserts above also count positions of downloads kept only in history.
+// Those are never shown in queue order, and without a filter SQLite reads the small
+// `idx_jobs_status_position` index instead of every record.
+
+/// `DELETE_UNLISTED` for one download, found by its ID.
+const DELETE_UNLISTED_JOB: &str = "DELETE FROM jobs WHERE id=? AND in_queue=0 AND NOT EXISTS (SELECT 1 FROM history WHERE history.job_id=jobs.id)";
 
 /// Rows this version can read. One unreadable record, for example after a
 /// downgrade, is skipped instead of keeping the app from opening.
@@ -607,5 +616,81 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn single_downloads_are_added_and_removed_without_reading_every_record() {
+        // One connection, so the limit below covers every statement.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query(
+            "WITH RECURSIVE positions(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM positions WHERE n<2048)
+             INSERT INTO jobs(id, request_json, status, progress_json, created_at, queue_position)
+             SELECT n, '{}', 'completed', '{}', 'now', n FROM positions",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Choosing a position may read the small index, never the records.
+        for sql in [INSERT_FIRST, INSERT_LAST] {
+            let plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            let details: Vec<String> = plan.iter().map(|row| row.get("detail")).collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|step| step.contains("COVERING INDEX idx_jobs_status_position")),
+                "{details:?}"
+            );
+        }
+
+        // Interrupts any statement that runs thousands of SQLite instructions,
+        // which reading 2,048 records does.
+        pool.acquire()
+            .await
+            .unwrap()
+            .lock_handle()
+            .await
+            .unwrap()
+            .set_progress_handler(4000, || false);
+        let db = Database { pool };
+        assert!(db.hide_job("1").await.unwrap());
+        assert!(matches!(db.job("1").await, Err(AppError::NotFound)));
+        // Still queued, so taking it off history deletes nothing.
+        db.remove_history("2").await.unwrap();
+        let left = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM jobs")
+            .fetch_one(&db.pool)
+            .await;
+        assert!(left.is_ok_and(|count| count == 2047));
+    }
+
+    #[tokio::test]
+    async fn downloads_kept_only_in_history_do_not_disturb_queue_order() {
+        let (_directory, db) = open().await;
+        for (id, first) in [("middle", false), ("lowest", true), ("highest", false)] {
+            db.insert_job(&queued(id), first).await.unwrap();
+        }
+        for id in ["lowest", "highest"] {
+            let mut done = queued(id);
+            done.status = JobStatus::Completed;
+            db.update_job(&done).await.unwrap();
+            db.hide_job(id).await.unwrap();
+        }
+        db.insert_job(&queued("first"), true).await.unwrap();
+        db.insert_job(&queued("last"), false).await.unwrap();
+
+        let order = ["first", "middle", "last"];
+        assert_eq!(ids(&db.queue().await.unwrap()), order);
+        assert_eq!(ids(&db.next_queued(3).await.unwrap()), order);
+        db.tidy().await.unwrap();
+        assert_eq!(ids(&db.queue().await.unwrap()), order);
+        assert_eq!(db.history().await.unwrap().len(), 2);
     }
 }
