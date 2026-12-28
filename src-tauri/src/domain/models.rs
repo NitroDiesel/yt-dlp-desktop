@@ -734,7 +734,6 @@ pub struct AppSnapshot {
     pub settings: AppSettings,
     pub queue: Vec<DownloadJob>,
     pub history: Vec<DownloadJob>,
-    pub dependencies: Vec<DependencyInfo>,
     pub hardware_acceleration: HardwareAccelerationInfo,
     pub queue_paused: bool,
 }

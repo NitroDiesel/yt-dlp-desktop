@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { useAppStore } from "../../app/store";
@@ -159,25 +159,49 @@ describe("SettingsView", () => {
     );
   });
 
-  it("updates yt-dlp on request and reports the new version", async () => {
+  const known = (version: string): DependencyInfo[] => [
+    { ...dependencies[0], version, message: undefined },
+    ...dependencies.slice(1),
+  ];
+
+  it.each([
+    ["an older version", known("2026.07.04"), "Updated yt-dlp to 2026.08.19."],
+    ["the same version", known("2026.08.19"), "yt-dlp 2026.08.19 is the latest version."],
+    ["a check still running", undefined, "yt-dlp 2026.08.19 is ready."],
+    ["a failed check", [], "yt-dlp 2026.08.19 is ready."],
+    ["no reported version", dependencies, "yt-dlp 2026.08.19 is ready."],
+  ])("updates yt-dlp on request and reports the result after %s", async (_, before, message) => {
     const user = userEvent.setup();
-    const updateEngine = vi.fn(async () => {
-      useAppStore.setState({
-        dependencies: [
-          { ...dependencies[0], source: "managed", version: "2026.08.19", message: undefined },
-          ...dependencies.slice(1),
-        ],
-      });
-    });
-    useAppStore.setState({ updateEngine });
+    // The list on screen can still be old when a newer check has overtaken this one.
+    const updateEngine = vi.fn().mockResolvedValue(known("2026.08.19"));
+    useAppStore.setState({ dependencies: before, updateEngine });
     render(<SettingsView />);
     await openSection(user, "Download engine");
 
     await user.click(screen.getByRole("button", { name: "Update now" }));
 
     expect(updateEngine).toHaveBeenCalledOnce();
-    expect(screen.getByRole("status")).toHaveTextContent("Updated yt-dlp to 2026.08.19.");
+    expect(screen.getByText(message)).toBeVisible();
+    act(() => useAppStore.setState({
+      dependencies: [{ ...known("2026.08.19")[0], source: "managed" }],
+    }));
     expect(screen.getByText("Updated")).toBeVisible();
+  });
+
+  it.each([
+    ["has no version", dependencies],
+    ["failed", []],
+    ["found a newly chosen custom tool", [{ ...known("2026.09.01")[0], source: "custom" as const }]],
+  ])("doesn't claim a yt-dlp update when the check after it %s", async (_, after) => {
+    const user = userEvent.setup();
+    useAppStore.setState({
+      dependencies: known("2026.07.04"),
+      updateEngine: vi.fn().mockResolvedValue(after),
+    });
+    render(<SettingsView />);
+    await openSection(user, "Download engine");
+    await user.click(screen.getByRole("button", { name: "Update now" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not verify the updated version");
   });
 
   it("explains a failed yt-dlp update and keeps the automatic setting editable", async () => {
