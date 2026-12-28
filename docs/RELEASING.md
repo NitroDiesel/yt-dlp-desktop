@@ -10,6 +10,8 @@ Official packages include the exact yt-dlp, Deno, FFmpeg, and FFprobe builds in 
 
 On Windows, FFmpeg and FFprobe use the shared build: `ffmpeg.exe` and `ffprobe.exe` are small and load the same FFmpeg DLLs, which are installed beside them. The DLL names contain FFmpeg's library versions, so an FFmpeg update can rename them. List them in both `packaging/components.json` (`libraries`) and `src-tauri/tauri.windows.conf.json`; preparing and verifying the sidecars fail when either list differs from the archive. App updates install over the previous version without deleting files it no longer ships, so when a DLL is renamed or dropped, also delete the old name from the installation folder in an NSIS installer hook.
 
+Pull requests build and test on Windows and Linux only, because GitHub's Mac runners can take over ten minutes to start. Their two Mac checks report success without building. CI builds and tests both Mac architectures on `main` after each merge, and the Release workflow refuses a tag whose commit didn't pass it. To test a Mac-sensitive change before merging, run the `CI` workflow on its branch from the Actions tab.
+
 ## Local verification
 
 ```powershell
