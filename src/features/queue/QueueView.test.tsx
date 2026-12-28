@@ -273,7 +273,9 @@ describe("Scrolling a long downloads list", () => {
     const skipped = Number(gap.nextElementSibling!.getAttribute("aria-posinset")) - 2;
     expect(gap.style.height).toBe(`${skipped * 61 + 44}px`);
     // Without this, WebKit jumps back when scrolling past the middle of the list.
-    expect(list.style.minHeight).toBe(`${501 * 61 + 44}px`);
+    expect(table.querySelector<HTMLElement>(".job-list__extent")!.style.height).toBe(`${501 * 61 + 44}px`);
+    // Its own size must not change, or Chromium stops keeping the rows in view in place.
+    expect(list).not.toHaveAttribute("style");
     expect(row(280)).toBeNull();
     Object.defineProperty(table, "clientHeight", { value: 2000 });
     resize(table, 2000);
