@@ -125,7 +125,7 @@ impl AppService {
         db.tidy().await?;
         let queue_paused = db.state(QUEUE_PAUSED).await?.as_deref() == Some("true");
         let mut settings = db.settings().await?;
-        if restore_last_download_directory(&mut settings).await {
+        if restore_last_download_directory(&mut settings, is_folder).await {
             db.save_settings(&settings).await?;
         }
         let executable = std::env::current_exe().map_err(|error| {
@@ -219,18 +219,18 @@ impl AppService {
     /// missing, one at a time. Failures stay quiet; the list falls back to the
     /// site's image, then to the file icon.
     async fn sync_thumbnails(&self) {
-        let (Ok(queue), Ok(history)) = (self.db.queue().await, self.db.history().await) else {
+        let Ok(mut sources) = self.db.listed_thumbnails().await else {
             return;
         };
-        let jobs: Vec<DownloadJob> = queue.into_iter().chain(history).collect();
-        let keep = jobs.iter().map(|job| job.id.clone()).collect();
+        let keep = sources.iter().map(|(id, _)| id.clone()).collect();
         self.thumbnails.prune(&keep).await;
+        drop(keep);
+        // Release cached URLs before the first potentially slow network request.
+        sources.retain(|(id, url)| url.is_some() && !self.thumbnails.has(id));
         let proxy = self.settings.read().await.proxy.clone();
-        for job in &jobs {
-            if let Some(url) = job.request.thumbnail.as_deref()
-                && !self.thumbnails.has(&job.id)
-            {
-                let _ = self.thumbnails.fetch(&job.id, url, proxy.as_deref()).await;
+        for (id, url) in sources {
+            if let Some(url) = url {
+                let _ = self.thumbnails.fetch(&id, &url, proxy.as_deref()).await;
             }
         }
     }
@@ -784,9 +784,13 @@ impl AppService {
         }
         Ok(())
     }
-    pub async fn save_settings(self: &Arc<Self>, settings: AppSettings) -> AppResult<AppSettings> {
+    pub async fn save_settings(
+        self: &Arc<Self>,
+        mut settings: AppSettings,
+    ) -> AppResult<AppSettings> {
         validate_settings(&settings)?;
         let mut current = self.settings.write().await;
+        preserve_pending_folders(&mut settings, &current);
         self.db.save_settings(&settings).await?;
         let tools_changed = current.yt_dlp_path != settings.yt_dlp_path
             || current.ffmpeg_path != settings.ffmpeg_path
@@ -1115,29 +1119,59 @@ fn validate_settings(settings: &AppSettings) -> AppResult<()> {
     Ok(())
 }
 
-async fn restore_last_download_directory(settings: &mut AppSettings) -> bool {
+async fn is_folder(path: PathBuf) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// How long launch waits for the last used folder.
+const FOLDER_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+// The window never receives the legacy list. Keep it through unrelated edits
+// until a folder is confirmed or the user changes the destination.
+fn preserve_pending_folders(edited: &mut AppSettings, current: &AppSettings) {
+    edited.legacy_recent_download_directories = if edited.last_download_directory
+        == current.last_download_directory
+        && edited.download_directory == current.download_directory
+    {
+        current.legacy_recent_download_directories.clone()
+    } else {
+        Vec::new()
+    };
+}
+
+/// Forgets a last used folder that is gone. The window stays blank until this
+/// returns, and a disconnected network drive can take over 20 seconds to answer,
+/// so a folder that doesn't answer in time is kept: it may be back by the next download.
+async fn restore_last_download_directory(
+    settings: &mut AppSettings,
+    is_folder: impl AsyncFn(PathBuf) -> bool,
+) -> bool {
     let original = settings.last_download_directory.clone();
-    let had_legacy_directories = !settings.legacy_recent_download_directories.is_empty();
-    let mut candidates = Vec::new();
-    if let Some(directory) = settings.last_download_directory.take() {
-        candidates.push(directory);
-    }
-    candidates.append(&mut settings.legacy_recent_download_directories);
-
-    settings.last_download_directory = None;
-    for directory in candidates {
+    let legacy = std::mem::take(&mut settings.legacy_recent_download_directories);
+    let legacy_count = legacy.len();
+    let mut candidates = settings
+        .last_download_directory
+        .take()
+        .into_iter()
+        .chain(legacy);
+    while let Some(directory) = candidates.next() {
         let path = PathBuf::from(&directory);
-        if path.is_absolute()
-            && tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
-            settings.last_download_directory = Some(directory);
-            break;
+        if !path.is_absolute() {
+            continue;
         }
+        match tokio::time::timeout(FOLDER_CHECK_TIMEOUT, is_folder(path)).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => settings.legacy_recent_download_directories = candidates.collect(),
+        }
+        settings.last_download_directory = Some(directory);
+        break;
     }
 
-    original != settings.last_download_directory || had_legacy_directories
+    original != settings.last_download_directory
+        || legacy_count != settings.legacy_recent_download_directories.len()
 }
 
 #[cfg(test)]
@@ -1235,6 +1269,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_on_a_disconnected_drive_is_kept_without_holding_up_launch() {
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut settings = AppSettings {
+            last_download_directory: Some(folder.clone()),
+            ..AppSettings::default()
+        };
+        let restore =
+            restore_last_download_directory(&mut settings, async |_| std::future::pending().await);
+        let changed = tokio::time::timeout(Duration::from_secs(5), restore)
+            .await
+            .expect("launch must not wait for the drive to answer");
+        assert!(!changed, "the saved settings stay as they are");
+        assert_eq!(settings.last_download_directory, Some(folder));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_legacy_folder_keeps_the_next_choice_across_settings_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let db = super::Database::connect(&root.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let missing = root.path().join("missing").to_string_lossy().into_owned();
+        let working = root.path().to_string_lossy().into_owned();
+        let mut settings = AppSettings {
+            legacy_recent_download_directories: vec![missing.clone(), working.clone()],
+            ..AppSettings::default()
+        };
+        assert!(
+            restore_last_download_directory(&mut settings, async |_| {
+                std::future::pending().await
+            })
+            .await
+        );
+        assert_eq!(settings.last_download_directory.as_ref(), Some(&missing));
+        db.save_settings(&settings).await.unwrap();
+
+        let current = db.settings().await.unwrap();
+        let mut edit: AppSettings =
+            serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
+        assert!(edit.legacy_recent_download_directories.is_empty());
+        edit.reduced_motion = !edit.reduced_motion;
+        super::preserve_pending_folders(&mut edit, &current);
+        db.save_settings(&edit).await.unwrap();
+
+        let mut next = db.settings().await.unwrap();
+        assert!(restore_last_download_directory(&mut next, super::is_folder).await);
+        assert_eq!(next.last_download_directory, Some(working));
+        assert!(next.legacy_recent_download_directories.is_empty());
+        db.save_settings(&next).await.unwrap();
+        assert_eq!(db.settings().await.unwrap(), next);
+    }
+
+    #[test]
+    fn choosing_a_new_destination_discards_pending_folders() {
+        let current = AppSettings {
+            last_download_directory: Some("tentative".into()),
+            legacy_recent_download_directories: vec!["fallback".into()],
+            ..AppSettings::default()
+        };
+        let mut edit = current.clone();
+        edit.last_download_directory = None;
+        super::preserve_pending_folders(&mut edit, &current);
+        assert!(edit.legacy_recent_download_directories.is_empty());
+    }
+
+    #[tokio::test]
     async fn last_download_directory_is_restored_or_cleared_when_deleted() {
         let root = tempfile::tempdir().unwrap();
         let saved = root.path().join("saved-videos");
@@ -1244,11 +1344,11 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(!restore_last_download_directory(&mut settings).await);
+        assert!(!restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
 
         fs::remove_dir(&saved).unwrap();
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert!(settings.last_download_directory.is_none());
     }
 
@@ -1262,7 +1362,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
         assert!(settings.legacy_recent_download_directories.is_empty());
     }
