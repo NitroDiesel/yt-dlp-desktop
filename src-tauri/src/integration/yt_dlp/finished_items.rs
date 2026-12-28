@@ -94,7 +94,7 @@ impl FinishedStore {
 
     /// The files this store creates, with their job IDs. Anything else in the
     /// folder is left alone.
-    fn files(&self) -> Vec<(PathBuf, String)> {
+    fn files(&self) -> impl Iterator<Item = (PathBuf, String)> {
         let own = |entry: fs::DirEntry| {
             let name = entry.file_name().into_string().ok()?;
             let id = name
@@ -105,8 +105,10 @@ impl FinishedStore {
             ours.then(|| (entry.path(), id.to_owned()))
         };
         fs::read_dir(&self.dir)
-            .map(|entries| entries.flatten().filter_map(own).collect())
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(own)
     }
 
     /// Only job IDs (UUIDs) name files, so nothing else in the folder is reached.
@@ -121,23 +123,36 @@ impl FinishedStore {
         let source = earlier
             .iter()
             .filter_map(|id| self.record(id))
-            .find(|path| path.is_file());
-        if let (Some(source), Some(target)) = (source, self.record(job_id)) {
-            let _ = fs::copy(source, target);
+            .find(|path| {
+                fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_RECORD_BYTES)
+            });
+        // Another scheduling pass may have started writing the new record.
+        // Never truncate it, even if the older job was still finishing.
+        if let (Some(source), Some(target)) = (source, self.record(job_id))
+            && let Ok(bytes) = fs::read(source)
+            && let Ok(mut file) = fs::File::create_new(target)
+        {
+            let _ = file.write_all(&bytes);
         }
     }
 
-    /// Deletes the records of downloads that `keep` does not list.
-    pub fn prune(&self, keep: &HashSet<String>) {
-        for (path, job_id) in self.files() {
-            if !keep.contains(&job_id) {
-                let _ = fs::remove_file(path);
-            }
+    /// Snapshot records before asking the database which jobs still exist.
+    /// A job added during the query must not lose its new record.
+    pub fn recorded_jobs(&self) -> Vec<String> {
+        self.files()
+            .filter(|(path, _)| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .map(|(_, id)| id)
+            .collect()
+    }
+
+    pub fn forget(&self, id: &str) {
+        if let Some(path) = self.record(id) {
+            let _ = fs::remove_file(path);
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.files().is_empty()
+        self.files().next().is_none()
     }
 
     /// Prepares a run. None when the request's results can't be tracked safely.
@@ -218,11 +233,16 @@ impl FinishedItems {
         })
         .ok()?;
         fs::create_dir_all(self.record.parent()?).ok()?;
-        let mut record = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.record)
-            .ok()?;
+        let mut record = match fs::symlink_metadata(&self.record) {
+            Ok(metadata) if metadata.is_file() => fs::OpenOptions::new()
+                .append(true)
+                .open(&self.record)
+                .ok()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::File::create_new(&self.record).ok()?
+            }
+            _ => return None,
+        };
         if record.metadata().ok()?.len() + line.len() as u64 >= MAX_RECORD_BYTES {
             return None;
         }
@@ -243,12 +263,10 @@ impl SkipList {
         }
         let keys = items.iter().map(|item| item.key.as_str());
         let keys = keys.collect::<BTreeSet<_>>();
+        let mut file = fs::File::create_new(&path).ok()?;
         let list = Self(path);
-        fs::write(
-            &list.0,
-            keys.into_iter().collect::<Vec<_>>().join("\n") + "\n",
-        )
-        .ok()?;
+        let contents = keys.into_iter().collect::<Vec<_>>().join("\n") + "\n";
+        file.write_all(contents.as_bytes()).ok()?;
         Some(list)
     }
 }
@@ -261,7 +279,8 @@ impl Drop for SkipList {
 
 /// Recorded items whose files all still exist and were not changed, oldest first. Unreadable lines are ignored.
 fn still_present(record: &Path, destination: &Path) -> Vec<FinishedItem> {
-    let small = fs::metadata(record).is_ok_and(|metadata| metadata.len() <= MAX_RECORD_BYTES);
+    let small = fs::symlink_metadata(record)
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_RECORD_BYTES);
     let text = small.then(|| fs::read(record).ok()).flatten();
     let mut items = Vec::<FinishedItem>::new();
     let mut known = HashMap::new();
@@ -566,7 +585,8 @@ mod tests {
         let retry = fixture.begin(RETRY);
         let list = retry.skip_list().unwrap().to_owned();
         assert!(list.is_file());
-        store.prune(&HashSet::from([RETRY.to_owned()]));
+        store.forget(JOB);
+        assert_eq!(store.recorded_jobs(), [RETRY]);
         assert!(!fixture.data.path().join(format!("{JOB}.jsonl")).exists());
         assert!(list.is_file(), "a running job keeps its list");
         drop(retry);
@@ -581,8 +601,31 @@ mod tests {
         }
         let store = FinishedStore::new(fixture.data.path().into());
         assert!(!list.exists());
-        store.prune(&HashSet::new());
+        store.forget(RETRY);
         assert!(store.is_empty());
         assert!(others.iter().all(|other| other.exists()));
+    }
+
+    #[test]
+    fn cleanup_and_carry_over_leave_newer_records_alone() {
+        let fixture = Fixture::new();
+        let store = FinishedStore::new(fixture.data.path().into());
+        fixture.finish(&fixture.begin(JOB), "a", "a.mp4");
+        let before = store.recorded_jobs();
+        fixture.finish(&fixture.begin(RETRY), "b", "b.mp4");
+        store.carry_over(&[JOB.into()], RETRY);
+        for id in before {
+            store.forget(&id);
+        }
+        let run = fixture.begin(RETRY);
+        assert_eq!(
+            fs::read_to_string(run.skip_list().unwrap()).unwrap(),
+            "site b\n"
+        );
+        let second = store
+            .begin(RETRY, &request(fixture.folder.path()), &settings())
+            .unwrap();
+        assert!(second.skip_list().is_none());
+        assert!(run.skip_list().unwrap().exists());
     }
 }

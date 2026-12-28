@@ -135,13 +135,11 @@ async fn run_once(
         .take()
         .ok_or_else(|| AppError::Process("yt-dlp stderr is unavailable".into()))?;
     let stdout_log = log.clone();
-    let stdout_task = tokio::spawn(read_lines(stdout, move |line| {
-        if !stdout_log.skipped(&line) {
-            stdout_log.line(&line);
-        }
-    }));
+    let stdout_task = tokio::spawn(read_lines(stdout, move |line| stdout_log.line(&line, true)));
     let stderr_log = log.clone();
-    let stderr_task = tokio::spawn(read_lines(stderr, move |line| stderr_log.line(&line)));
+    let stderr_task = tokio::spawn(read_lines(stderr, move |line| {
+        stderr_log.line(&line, false)
+    }));
     let status = tokio::select! {
         status = child.wait() => Some(status?),
         _ = cancel.cancelled() => {
@@ -240,18 +238,15 @@ impl Log {
         else {
             return false;
         };
-        if matches!(parse_protocol_line(line), Ok(None)) {
-            if let Some(file) = finished.skipped_file(line) {
-                self.lock().skipped = Some(file);
-            }
-            return true;
+        if let Some(file) = finished.skipped_file(line) {
+            self.lock().skipped = Some(file);
         }
-        false
+        true
     }
 
     /// Handles a line from either pipe: yt-dlp writes download progress to stdout
     /// but post-processing progress to stderr.
-    fn line(&self, line: &str) {
+    fn line(&self, line: &str, stdout: bool) {
         match parse_protocol_line(line) {
             Ok(Some(ProtocolEvent::Download { progress, id })) => {
                 // A file that already exists is reported as finished without a
@@ -276,8 +271,12 @@ impl Log {
                     state.output_path = Some(filepath.clone());
                     state.output_created = state.transferred.take().as_ref() == Some(&item.id);
                     state.ambiguous_item |= !item.is_unique();
+                    let created = state.output_created;
+                    // The destination may be on a slow drive. Keep the other
+                    // pipe and the runner free while checking the file.
+                    drop(state);
                     if let Some(finished) = &self.finished
-                        && state.output_created
+                        && created
                     {
                         finished.add(&item, Path::new(&filepath));
                     }
@@ -287,6 +286,7 @@ impl Log {
                     });
                 }
             }
+            Ok(None) if stdout && self.skipped(line) => {}
             Ok(None) => self.diagnostic(line),
             Err(error) => self.diagnostic(&format!("Progress record ignored: {error}")),
         }
@@ -371,8 +371,8 @@ mod tests {
             staged: false,
             finished: None,
         };
-        log.line("fetching access_token=private-value");
-        log.line(&"x".repeat(100_000));
+        log.line("fetching access_token=private-value", false);
+        log.line(&"x".repeat(100_000), false);
         for index in 0..MAX_DIAGNOSTIC_LINES {
             log.diagnostic(&index.to_string());
         }

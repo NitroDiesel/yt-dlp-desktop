@@ -242,10 +242,15 @@ impl AppService {
 
     /// Drops the finished-item records of playlists that left every list.
     async fn prune_finished_items(&self) {
-        if !self.finished_items.is_empty()
+        let recorded = self.finished_items.recorded_jobs();
+        if !recorded.is_empty()
             && let Ok(keep) = self.db.job_ids().await
         {
-            self.finished_items.prune(&keep);
+            for id in recorded {
+                if !keep.contains(&id) {
+                    self.finished_items.forget(&id);
+                }
+            }
         }
     }
 
@@ -521,9 +526,11 @@ impl AppService {
         let mut result = match executable {
             Some(executable) => match build_download_args(&job.request, &settings) {
                 Ok(mut plan) => {
-                    plan.finished = tokio::task::block_in_place(|| {
-                        self.finished_items.begin(&job.id, &job.request, &settings)
-                    });
+                    if job.request.is_playlist {
+                        plan.finished = tokio::task::block_in_place(|| {
+                            self.finished_items.begin(&job.id, &job.request, &settings)
+                        });
+                    }
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let runner_cancel = cancel.clone();
                     let runner = tokio::spawn(async move {
@@ -791,15 +798,21 @@ impl AppService {
     /// A stopped download that has left every list no longer needs the partial
     /// files kept for a retry, so they are deleted in the background.
     async fn discard_leftovers(&self, job: DownloadJob) {
-        self.prune_finished_items().await;
         let stopped = matches!(
             job.status,
             JobStatus::Failed | JobStatus::Cancelled | JobStatus::Interrupted
         );
-        if stopped && matches!(self.db.job(&job.id).await, Err(AppError::NotFound)) {
-            tauri::async_runtime::spawn(async move {
-                discard_leftovers(&job.request).await;
-            });
+        if (stopped || job.request.is_playlist)
+            && matches!(self.db.job(&job.id).await, Err(AppError::NotFound))
+        {
+            if job.request.is_playlist {
+                self.finished_items.forget(&job.id);
+            }
+            if stopped {
+                tauri::async_runtime::spawn(async move {
+                    discard_leftovers(&job.request).await;
+                });
+            }
         }
     }
 
