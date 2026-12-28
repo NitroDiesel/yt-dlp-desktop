@@ -55,10 +55,8 @@ pub async fn reveal_path(path: &Path, folder: &Path) -> AppResult<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let Some(mut command) = reveal_command(path) else {
-            return open_path(folder).await;
-        };
-        command
+        let _ = folder;
+        reveal_command(path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -112,10 +110,10 @@ fn explorer_name(path: &Path) -> Option<Vec<u16>> {
 }
 
 #[cfg(target_os = "macos")]
-fn reveal_command(path: &Path) -> Option<Command> {
+fn reveal_command(path: &Path) -> Command {
     let mut command = Command::new("open");
     command.arg("-R").arg(path);
-    Some(command)
+    command
 }
 
 /// Starting a file manager can take a moment, but a click must do something.
@@ -187,7 +185,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn finder_selects_the_file() {
-        let command = reveal_command(Path::new("/tmp/One, two.mp4")).unwrap();
+        let command = reveal_command(Path::new("/tmp/One, two.mp4"));
         let command = command.as_std();
         assert_eq!(command.get_program(), "open");
         assert!(command.get_args().eq(["-R", "/tmp/One, two.mp4"]));
