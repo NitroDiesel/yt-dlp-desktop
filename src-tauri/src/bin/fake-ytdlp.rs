@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     process::{Command, exit},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const PREFIX: &str = "__YTDLP_GUI__";
@@ -18,12 +18,18 @@ fn main() {
     }
     let scenario = args.last().map(String::as_str).unwrap_or_default();
     if scenario.contains("cancel") {
-        loop {
-            thread::sleep(Duration::from_millis(100));
-        }
+        println!("waiting for cancellation");
+        thread::sleep(Duration::from_secs(15));
+        return;
     }
-    if scenario.contains("hold-pipes") {
-        thread::sleep(Duration::from_secs(14));
+    if scenario == "hold-pipes" {
+        // The test drops its temporary folder once the runner returns. Keep
+        // both pipes open past its deadline even if the runner never returns.
+        let output = PathBuf::from(&args[1]);
+        let started = Instant::now();
+        while output.exists() && started.elapsed() < Duration::from_secs(14) {
+            thread::sleep(Duration::from_millis(20));
+        }
         return;
     }
     if scenario.contains("failure") {
@@ -72,6 +78,7 @@ fn main() {
         // The child inherits stdout and stderr and outlives this process.
         #[allow(clippy::zombie_processes)]
         Command::new(std::env::current_exe().unwrap())
+            .arg(output)
             .arg("hold-pipes")
             .spawn()
             .unwrap();

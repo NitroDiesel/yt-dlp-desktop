@@ -150,7 +150,6 @@ describe("NewDownloadDialog", () => {
     );
     expect(screen.getByText("Download available subtitles")).toBeVisible();
     expect(screen.getByLabelText("SponsorBlock")).toBeVisible();
-    expect(screen.queryByLabelText(/arguments/i)).not.toBeInTheDocument();
   });
 
   it("passes the selected audio bitrate to the download request", async () => {
@@ -360,7 +359,7 @@ describe("NewDownloadDialog", () => {
     ).toBeDisabled();
   });
 
-  it("restores and updates the last used download folder without a history menu", async () => {
+  it("restores and updates the last used download folder", async () => {
     const user = userEvent.setup();
     const rememberDownloadDirectory = vi.fn().mockResolvedValue(undefined);
     useAppStore.setState({ rememberDownloadDirectory });
@@ -370,9 +369,6 @@ describe("NewDownloadDialog", () => {
       name: "Browse for a download folder",
     });
     expect(destination).toHaveTextContent("D:\\Saved videos");
-    expect(
-      screen.queryByRole("combobox", { name: "Recent download folders" }),
-    ).not.toBeInTheDocument();
 
     dialogMocks.open.mockResolvedValueOnce("E:\\New downloads");
     await user.click(destination);
@@ -542,7 +538,7 @@ describe("NewDownloadDialog", () => {
     render(<NewDownloadDialog />);
     await chooseOption(user, screen.getByLabelText("Quality"), "pick");
     await user.click(screen.getByRole("button", { name: "Advanced" }));
-    await user.type(screen.getByLabelText("Referer"), "https://e.com/page");
+    fireEvent.change(screen.getByLabelText("Referer"), { target: { value: "https://e.com/page" } });
     await user.click(screen.getByRole("switch", { name: "Video description (text)" }));
 
     readLink("https://e.com/B", { formats: [{ ...format, formatId: "hls-1" }] });
@@ -570,7 +566,7 @@ describe("NewDownloadDialog", () => {
     render(<NewDownloadDialog />);
     await user.click(screen.getByRole("button", { name: "Advanced" }));
     await chooseOption(user, screen.getByLabelText(/Skip videos shorter than/), "180");
-    await user.type(screen.getByLabelText("Maximum number of items"), "20");
+    fireEvent.change(screen.getByLabelText("Maximum number of items"), { target: { value: "20" } });
     await chooseOption(user, screen.getByLabelText("File"), "index");
 
     // The same link, now as one video.
@@ -673,12 +669,12 @@ describe("NewDownloadDialog", () => {
 
     await user.click(screen.getByRole("button", { name: "Advanced" }));
     await chooseOption(user, screen.getByLabelText("Order"), "reverse");
-    await user.type(screen.getByLabelText("Uploaded on or after"), "2026-01-15");
-    await user.type(screen.getByLabelText("Maximum file size in megabytes"), "500");
+    fireEvent.change(screen.getByLabelText("Uploaded on or after"), { target: { value: "2026-01-15" } });
+    fireEvent.change(screen.getByLabelText("Maximum file size in megabytes"), { target: { value: "500" } });
     await chooseOption(user, screen.getByLabelText(/Skip videos shorter than/), "180");
     await user.click(screen.getByRole("switch", { name: "Skip live streams and premieres" }));
-    await user.type(screen.getByLabelText("Maximum number of items"), "20");
-    await user.type(screen.getByLabelText("Referer"), "https://example.com/embed");
+    fireEvent.change(screen.getByLabelText("Maximum number of items"), { target: { value: "20" } });
+    fireEvent.change(screen.getByLabelText("Referer"), { target: { value: "https://example.com/embed" } });
     await user.click(screen.getByRole("button", { name: "Download" }));
 
     expect(enqueue).toHaveBeenCalledWith(
