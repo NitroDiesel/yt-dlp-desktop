@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { DownloadJob, JobStatus } from "../types/contracts";
-import { countDownloads, linkFromText, mergeDownloads, removableFiles } from "./jobs";
+import { countDownloads, linkFromText, mergeDownloads, removableFiles, visibleDownloads } from "./jobs";
 
 function job(id: string, status: JobStatus, finishedAt?: string): DownloadJob {
   return {
@@ -54,6 +54,25 @@ describe("downloads list", () => {
       stopped: 1,
       failed: 1,
     });
+  });
+
+  it("shows a filter's rows newest first and ignores a job's older history entry", () => {
+    const queue = [
+      job("live", "downloading"),
+      job("retried", "completed", "2026-09-04T10:00:00Z"),
+      job("older", "failed", "2026-09-01T10:00:00Z"),
+    ];
+    const history = [
+      job("live", "failed", "2026-09-05T10:00:00Z"),
+      job("retried", "failed", "2026-09-03T10:00:00Z"),
+      job("newer", "cancelled", "2026-09-02T10:00:00Z"),
+      job("done", "completed", "2026-09-01T10:00:00Z"),
+    ];
+    const ids = (filter: "stopped" | "completed") =>
+      visibleDownloads(queue, history, filter).map((item) => item.id);
+
+    expect(ids("stopped")).toEqual(["newer", "older"]);
+    expect(ids("completed")).toEqual(["retried", "done"]);
   });
 
   it("counts only real failures as failed", () => {
