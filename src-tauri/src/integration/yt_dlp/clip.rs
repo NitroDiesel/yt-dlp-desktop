@@ -19,6 +19,7 @@ use tokio::{fs, process::Command};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::domain::CodecPreference;
 use crate::integration::{
     output_files::rename,
     process::{configure_background_process, terminate_process_tree, tie_to_app},
@@ -32,6 +33,7 @@ const TOLERANCE: f64 = 0.0006;
 #[derive(Debug, Clone)]
 pub struct ClipCut {
     pub ffmpeg: PathBuf,
+    pub codec: CodecPreference,
     pub start: f64,
     pub end: f64,
     /// yt-dlp arguments for its own exact cut, used when this one fails.
@@ -48,6 +50,7 @@ pub enum Cut {
 }
 
 const FOLDER_PREFIX: &str = ".clip-";
+const OWNER: &str = ".yt-dlp-desktop-clip";
 
 /// A folder this attempt created and nothing else uses. It is deleted however
 /// the attempt ends.
@@ -66,13 +69,25 @@ impl OwnedFolder {
             let ours = name
                 .strip_prefix(FOLDER_PREFIX)
                 .is_some_and(|id| id.len() == 8 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
-            if ours && entry.file_type().await?.is_dir() {
+            let marker = entry.path().join(OWNER);
+            if ours
+                && entry.file_type().await?.is_dir()
+                && fs::symlink_metadata(&marker)
+                    .await
+                    .is_ok_and(|m| m.is_file() && m.len() == name.len() as u64)
+                && fs::read(&marker)
+                    .await
+                    .is_ok_and(|bytes| bytes == name.as_bytes())
+            {
                 let _ = fs::remove_dir_all(entry.path()).await;
             }
         }
         // Short, because the title after it may already be long for Windows.
         let id = Uuid::new_v4().simple().to_string();
-        Self::create(job_folder.join(format!("{FOLDER_PREFIX}{}", &id[..8]))).await
+        let name = format!("{FOLDER_PREFIX}{}", &id[..8]);
+        let folder = Self::create(job_folder.join(&name)).await?;
+        fs::write(folder.path().join(OWNER), name).await?;
+        Ok(folder)
     }
 
     /// Fails when anything with this name exists.
@@ -85,24 +100,50 @@ impl OwnedFolder {
         &self.0
     }
 
-    /// Moves the finished files into the job's folder, which holds nothing but
-    /// this job's own files, and returns the new paths of `outputs`.
-    pub async fn hand_over(
+    /// Never act on a child-reported path outside this attempt. Only the
+    /// single, verified media file can leave the temporary directory.
+    pub async fn finish(
         &self,
-        job_folder: &Path,
         outputs: &[String],
-    ) -> io::Result<Vec<String>> {
-        let mut entries = fs::read_dir(&self.0).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_file() {
-                rename(&entry.path(), &job_folder.join(entry.file_name())).await?;
-            }
+        clip: &ClipCut,
+        cancel: &CancellationToken,
+    ) -> io::Result<(Cut, PathBuf)> {
+        let [output] = outputs else {
+            return Err(failed("expected a single clip"));
+        };
+        let file = Path::new(output);
+        let name = file
+            .file_name()
+            .ok_or_else(|| failed("missing clip name"))?;
+        if file.parent() != Some(self.path())
+            || !fs::symlink_metadata(self.path()).await?.is_dir()
+            || !matches!(
+                file.extension().and_then(|ext| ext.to_str()),
+                Some("webm" | "mp4" | "mkv")
+            )
+            || !fs::symlink_metadata(file).await?.is_file()
+        {
+            return Err(failed("unexpected clip output"));
         }
-        Ok(outputs
-            .iter()
-            .filter_map(|output| Path::new(output).file_name())
-            .map(|name| job_folder.join(name).to_string_lossy().into_owned())
-            .collect())
+        let target = self
+            .path()
+            .parent()
+            .ok_or_else(|| failed("missing job folder"))?
+            .join(name);
+        // A previous attempt may already have staged an exact clip. Leave
+        // that file to yt-dlp's usual retry and overwrite handling.
+        match fs::symlink_metadata(&target).await {
+            Ok(_) => return Err(failed("clip is already staged")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let result = cut(file, clip, cancel).await?;
+        if !matches!(result, Cut::Cancelled) && !cancel.is_cancelled() {
+            rename(file, &target).await?;
+            Ok((result, target))
+        } else {
+            Ok((Cut::Cancelled, target))
+        }
     }
 }
 
@@ -114,7 +155,7 @@ impl Drop for OwnedFolder {
 
 /// Replaces `file`, a section copied with its original timestamps, with the
 /// exact clip. `file` is in a folder only this attempt uses.
-pub async fn cut(file: &Path, clip: &ClipCut, cancel: &CancellationToken) -> io::Result<Cut> {
+async fn cut(file: &Path, clip: &ClipCut, cancel: &CancellationToken) -> io::Result<Cut> {
     let folder = OwnedFolder::create(file.with_file_name(".cut")).await?;
     let folder = folder.path();
     // Plain names also need no quoting in the list of files to join.
@@ -162,11 +203,14 @@ impl Work<'_> {
     /// Encodes the frames before the first keyframe and copies the rest.
     async fn join(&self, listing: &Listing) -> io::Result<()> {
         let ClipCut { start, end, .. } = *self.clip;
-        let encoder = head_encoder(&listing.streams)
+        let (codec, encoder) = head_encoder(&listing.streams)
             .ok_or_else(|| failed("only 8-bit VP9 and AV1 can be joined"))?;
+        if !self.source.ends_with(".webm") || codec != self.clip.codec {
+            return Err(failed("the selected WebM codec was not available"));
+        }
         let plan = JoinPlan::new(&listing.packets, start, end)
             .ok_or_else(|| failed("the frames of the clip were not found in order"))?;
-        if plan.key.is_some() && encoder.contains(&"libsvtav1") {
+        if plan.key.is_some() && codec == CodecPreference::Av1 {
             // An AV1 file may keep the decoder settings only in its header, which
             // the joined file takes from the encoded part.
             let headers = self
@@ -416,11 +460,11 @@ impl JoinPlan {
 }
 
 /// Whether the copied section has the times of the full video, so the clip can be
-/// found in it. The last second may be missing: a site's duration is rounded.
+/// found in it. Leave short sections to yt-dlp rather than accepting a missing tail.
 fn covers(packets: &[Packet], start: f64, end: f64) -> bool {
     let times = || packets.iter().map(|packet| packet.time);
     times().any(|time| time <= start + 0.1)
-        && times().any(|time| time >= start && time >= end - 1.0)
+        && times().any(|time| time >= start && time >= end - 0.1)
 }
 
 fn same_time(left: f64, right: f64) -> bool {
@@ -431,7 +475,7 @@ fn same_time(left: f64, right: f64) -> bool {
 /// listing, for the formats whose keyframes can follow frames of another
 /// encoder. The quality is above that of yt-dlp's cut: only a few frames are
 /// encoded, so their size hardly matters.
-fn head_encoder(streams: &str) -> Option<&'static [&'static str]> {
+fn head_encoder(streams: &str) -> Option<(CodecPreference, &'static [&'static str])> {
     static VIDEO: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r"(?m)^\s*Stream #0:\d+\S*: Video: (.*)$").unwrap());
     static FORMAT: LazyLock<regex::Regex> = LazyLock::new(|| {
@@ -439,21 +483,27 @@ fn head_encoder(streams: &str) -> Option<&'static [&'static str]> {
     });
     let video = VIDEO.captures(streams)?.get(1)?.as_str();
     match FORMAT.captures(video)?.get(1)?.as_str() {
-        codec if codec.starts_with("vp9") => Some(&[
-            "-c:v",
-            "libvpx-vp9",
-            "-deadline",
-            "realtime",
-            "-cpu-used",
-            "6",
-            "-row-mt",
-            "1",
-            "-crf",
-            "20",
-            "-b:v",
-            "0",
-        ]),
-        _ => Some(&["-c:v", "libsvtav1", "-preset", "8", "-crf", "20"]),
+        codec if codec.starts_with("vp9") => Some((
+            CodecPreference::Vp9,
+            &[
+                "-c:v",
+                "libvpx-vp9",
+                "-deadline",
+                "realtime",
+                "-cpu-used",
+                "6",
+                "-row-mt",
+                "1",
+                "-crf",
+                "20",
+                "-b:v",
+                "0",
+            ],
+        )),
+        _ => Some((
+            CodecPreference::Av1,
+            &["-c:v", "libsvtav1", "-preset", "8", "-crf", "20"],
+        )),
     }
 }
 
@@ -497,7 +547,8 @@ mod tests {
         assert_eq!(JoinPlan::new(&reordered, 0.0, 1.0), None);
 
         let section = [packet(58.0, true), packet(64.0, false)];
-        assert!(covers(&section, 60.0, 64.5));
+        assert!(covers(&section, 60.0, 64.03));
+        assert!(!covers(&section, 60.0, 64.5));
         assert!(!covers(&section, 60.0, 70.0));
         assert!(!covers(&section, 57.0, 64.5));
         // Timestamps that start again at zero.
@@ -512,7 +563,7 @@ mod tests {
             head_encoder(&format!(
                 "Input #0\n  Stream #0:0[0x1](und): Video: {video}\n"
             ))
-            .map(|args| args[1])
+            .map(|(_, args)| args[1])
         };
         assert_eq!(
             encoder("vp9 (Profile 0), yuv420p(tv, bt709), 1920x1080"),
@@ -540,10 +591,7 @@ mod tests {
             std::fs::write(path(name).join("file"), "kept").unwrap();
         }
         let folder = OwnedFolder::for_copy(job.path()).await.unwrap();
-        assert!(
-            !path(".clip-0123abcd").exists(),
-            "an earlier attempt's folder"
-        );
+        assert!(path(".clip-0123abcd").join("file").exists());
         assert!(path(".clip-notes").join("file").exists());
         assert!(OwnedFolder::create(path("cut")).await.is_err());
         assert!(path("cut").join("file").exists());
@@ -553,10 +601,33 @@ mod tests {
         std::fs::write(&file, "section").unwrap();
         let clip = ClipCut {
             ffmpeg: path("missing"),
+            codec: CodecPreference::Vp9,
             start: 1.0,
             end: 2.0,
             fallback_args: Vec::new(),
         };
+        let outside = path("outside.webm");
+        std::fs::write(&outside, "kept").unwrap();
+        let token = CancellationToken::new();
+        for reported in [outside.clone(), folder.path().join("../outside.webm")] {
+            assert!(
+                folder
+                    .finish(&[reported.to_string_lossy().into_owned()], &clip, &token)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+        }
+        assert!(folder.finish(&[], &clip, &token).await.is_err());
+        std::fs::write(path("T.webm"), "exact").unwrap();
+        assert!(
+            folder
+                .finish(&[file.to_string_lossy().into_owned()], &clip, &token)
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read_to_string(path("T.webm")).unwrap(), "exact");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "section");
         std::fs::create_dir(folder.path().join(".cut")).unwrap();
         assert!(cut(&file, &clip, &CancellationToken::new()).await.is_err());
         assert!(file.exists() && folder.path().join(".cut").exists());
@@ -567,9 +638,6 @@ mod tests {
         let own = folder.path().to_path_buf();
         drop(folder);
         assert!(!own.exists());
-        assert!(
-            !path("T.webm").exists(),
-            "the inexact section is never handed over"
-        );
+        assert_eq!(std::fs::read_to_string(path("T.webm")).unwrap(), "exact");
     }
 }

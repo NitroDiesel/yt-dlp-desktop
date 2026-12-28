@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     args::DownloadPlan,
-    clip::{ClipCut, Cut, OwnedFolder, cut},
+    clip::{ClipCut, Cut, OwnedFolder},
     parser::{ProtocolEvent, parse_protocol_line},
     probe::redact,
     staging::StagingFolder,
@@ -83,10 +83,12 @@ pub async fn run_download(
         .as_ref()
         .map(StagingFolder::path)
         .or(plan.destination.as_deref());
-    let status = match (&plan.clip, folder) {
-        (Some(clip), Some(folder)) => {
+    let status = match (&plan.clip, staging.as_ref()) {
+        (Some(clip), Some(staged)) => {
+            let folder = staged.path();
             match copy_and_cut(executable, folder, &plan.args, clip, &cancel, &log).await? {
                 ClipResult::Finished(status) => status,
+                ClipResult::StartOver if cancel.is_cancelled() => None,
                 ClipResult::StartOver => {
                     log.lock().outputs.clear();
                     let args = &clip.fallback_args;
@@ -94,7 +96,10 @@ pub async fn run_download(
                 }
             }
         }
-        _ => run_engine(executable, folder, &plan.args, &cancel, &log).await?,
+        (Some(clip), None) => {
+            run_engine(executable, folder, &clip.fallback_args, &cancel, &log).await?
+        }
+        (None, _) => run_engine(executable, folder, &plan.args, &cancel, &log).await?,
     };
 
     let Some(status) = status else {
@@ -180,20 +185,20 @@ async fn copy_and_cut(
     let _ = log
         .events
         .send(RunnerEvent::PostProcess("Cutting the clip".into()));
-    for file in &files {
-        match cut(Path::new(file), clip, cancel).await {
-            Ok(Cut::Joined) => {}
-            Ok(Cut::Encoded(reason)) => {
-                log.diagnostic(&format!("The whole clip was encoded again: {reason}"));
-            }
-            Ok(Cut::Cancelled) => return Ok(ClipResult::Finished(None)),
-            Err(error) => return start_over(error),
-        }
-    }
-    match folder.hand_over(job_folder, &files).await {
-        Ok(outputs) => log.lock().outputs = outputs,
+    let (result, output) = match folder.finish(&files, clip, cancel).await {
+        Ok(finished) => finished,
         Err(error) => return start_over(error),
+    };
+    match result {
+        Cut::Joined => {}
+        Cut::Encoded(reason) => {
+            log.diagnostic(&format!("The whole clip was encoded again: {reason}"));
+        }
+        Cut::Cancelled => return Ok(ClipResult::Finished(None)),
     }
+    log.lock()
+        .outputs
+        .push(output.to_string_lossy().into_owned());
     Ok(ClipResult::Finished(Some(status)))
 }
 

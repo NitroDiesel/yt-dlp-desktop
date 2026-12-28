@@ -50,14 +50,13 @@ The plugin comes from a pinned commit of tauri-apps/plugins-workspace#3759, not 
 
 ### Exact clips
 
-yt-dlp's exact cut (`--force-keyframes-at-cuts`) encodes the whole clip again on the CPU with the container's default codec, so an AV1 source became VP9 in WebM or H.264 in MP4. The app takes a shorter way when it can:
+By default yt-dlp makes exact cuts with `--force-keyframes-at-cuts`, encoding the whole clip. The runner can shorten that step for a single video when the user explicitly prefers VP9 or AV1 and leaves the container unset or chooses WebM. Audio, custom formats, GPU conversion, extra files, expert arguments, and edits such as chapter splitting or sponsor removal use the usual yt-dlp path.
 
-1. yt-dlp copies the section, which then starts at the keyframe before the clip. `-copyts -start_at_zero` keeps the times of the full video, and `-copyts` in yt-dlp's later FFmpeg steps stops them from being reset. The runner needs those times to find the exact start.
-2. For 8-bit 4:2:0 VP9 and AV1, `clip::cut` encodes only the frames before the first keyframe inside the clip, in the same codec, and copies every later frame and the audio unchanged. It then counts the frames of the joined file. Audio starts at the first packet at or after the cut, at most about 20 ms later, and stays in sync.
-3. Other formats, such as H.264, whose decoder settings can't change inside an MP4, are encoded in full from the copied section, as yt-dlp does. The same happens if joining fails. Encoding then starts only after the download, so on a slow connection such a clip takes longer than yt-dlp's own cut, which does both at once.
-4. If the section can't be copied or cut at all, yt-dlp runs again with its own exact cut.
+1. yt-dlp copies a section from the preceding keyframe into a fresh `.clip-<random>` subfolder of the claimed job folder. FFmpeg preserves source timestamps so the runner can locate the requested start. The runner accepts only one regular media file directly inside that subfolder.
+2. For WebM with a matching 8-bit 4:2:0 video stream, the runner encodes frames up to the first keyframe in the clip and copies the rest. Audio starts with the first packet at or after the cut. The runner checks the joined video packet count and timestamp order. Keeping the original bitrate can mean larger files, and encoding the opening AV1 frames can raise peak memory use.
+3. A codec preference sorts formats and does not guarantee a match. If the source is unsuitable or joining fails, the runner encodes the entire downloaded section to make the exact cut. This can be slower on a slow connection because encoding starts after downloading. If local cutting fails or the section has unexpected timestamps, yt-dlp retries with its own exact cut. Cancellation stops the attempt.
 
-yt-dlp copies the section into a new `.clip-<random>` folder inside the job's folder, and only the finished exact clip moves up. A retry, and yt-dlp's own cut, therefore never find the inexact section under the final name. The folder is deleted however the attempt ends; one left by a crash is deleted by the next attempt. yt-dlp makes the exact cut itself for audio-only downloads, a chosen MP4 container (whose exact clips stay H.264 and AAC for compatibility), a preference for H.264, expert arguments, and options that need the finished clip: embedded subtitles or thumbnails, splitting or removing chapters, removing sponsor segments, and recording a live stream from its start.
+Only the finished clip moves up for normal publication. An existing staged clip is left to yt-dlp's retry handling. Each attempt removes its temporary folder on exit. After a crash the next attempt cleans up only subfolders with both the expected name and a matching ownership marker.
 
 ### Output files
 

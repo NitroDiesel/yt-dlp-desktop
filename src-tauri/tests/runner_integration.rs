@@ -11,7 +11,9 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
-    domain::{AppSettings, ClipOptions, DownloadOptions, DownloadRequest, MediaMode},
+    domain::{
+        AppSettings, ClipOptions, CodecPreference, DownloadOptions, DownloadRequest, MediaMode,
+    },
     integration::{
         dependencies::DependencyManager,
         yt_dlp::{DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download},
@@ -397,7 +399,11 @@ fn video_packets(tool: &Path, file: &Path) -> Vec<String> {
 }
 
 /// Two seconds of 30 fps video from 2.5 s, with a keyframe every second.
-async fn exact_clip(encoder: &[&str], name: &str) -> Option<(Vec<String>, Vec<String>, String)> {
+async fn exact_clip(
+    encoder: &[&str],
+    name: &str,
+    preference: CodecPreference,
+) -> Option<(Vec<String>, Vec<String>, String)> {
     let (engine, tool) = (bundled_engine()?, bundled_tool("ffmpeg")?);
     let folder = tempfile::tempdir().unwrap();
     let source = folder.path().join(name);
@@ -414,6 +420,7 @@ async fn exact_clip(encoder: &[&str], name: &str) -> Option<(Vec<String>, Vec<St
     let url = serve_file(name, std::fs::read(&source).unwrap());
     let mut value = request(&destination, &url, false);
     value.options.embed_metadata = true;
+    value.options.codec_preference = Some(preference);
     value.options.clip = Some(ClipOptions {
         start_seconds: 2.5,
         duration_seconds: 2.0,
@@ -447,7 +454,33 @@ async fn an_exact_vp9_clip_encodes_only_the_frames_before_a_keyframe() {
         "-cpu-used",
         "8",
     ];
-    let Some((source, clip, log)) = exact_clip(&encoder, "video.webm").await else {
+    let Some((source, clip, log)) = exact_clip(&encoder, "video.webm", CodecPreference::Vp9).await
+    else {
+        return;
+    };
+    assert_eq!(clip.len(), 60, "{log}");
+    assert_ne!(clip[..15], source[75..90]);
+    assert_eq!(clip[15..], source[90..135], "{log}");
+}
+
+#[tokio::test]
+async fn an_exact_av1_clip_keeps_packets_after_the_first_keyframe() {
+    let Some(tool) = bundled_tool("ffmpeg") else {
+        return;
+    };
+    if !ffmpeg(&tool, &["-encoders"]).contains("libsvtav1") {
+        return;
+    }
+    let encoder = [
+        "-c:v",
+        "libsvtav1",
+        "-preset",
+        "10",
+        "-force_key_frames",
+        "2,3,4",
+    ];
+    let Some((source, clip, log)) = exact_clip(&encoder, "video.webm", CodecPreference::Av1).await
+    else {
         return;
     };
     assert_eq!(clip.len(), 60, "{log}");
@@ -458,7 +491,7 @@ async fn an_exact_vp9_clip_encodes_only_the_frames_before_a_keyframe() {
 #[tokio::test]
 async fn an_exact_h264_clip_is_encoded_in_full() {
     let encoder = ["-c:v", "libx264", "-preset", "ultrafast"];
-    let Some((_, clip, log)) = exact_clip(&encoder, "video.mp4").await else {
+    let Some((_, clip, log)) = exact_clip(&encoder, "video.mp4", CodecPreference::Vp9).await else {
         return;
     };
     assert_eq!(clip.len(), 60);
@@ -471,6 +504,7 @@ async fn an_exact_h264_clip_is_encoded_in_full() {
 async fn a_clip_that_cannot_be_cut_is_downloaded_the_usual_way() {
     let folder = tempfile::tempdir().unwrap();
     let mut value = request(folder.path(), "https://example.test/clip", false);
+    value.options.codec_preference = Some(CodecPreference::Vp9);
     value.options.clip = Some(ClipOptions {
         start_seconds: 1.0,
         duration_seconds: 2.0,
@@ -487,6 +521,7 @@ async fn a_clip_that_cannot_be_cut_is_downloaded_the_usual_way() {
         .path()
         .join(format!(".yt-dlp-desktop-{key}/.clip-0123abcd"));
     std::fs::create_dir_all(&interrupted).unwrap();
+    std::fs::write(interrupted.join(".yt-dlp-desktop-clip"), ".clip-0123abcd").unwrap();
     std::fs::write(interrupted.join("fixture.webm"), "not exact").unwrap();
 
     let (outcome, events) = run(&fake_engine(), plan).await;
@@ -506,6 +541,7 @@ async fn a_clip_that_cannot_be_cut_is_downloaded_the_usual_way() {
 async fn cancelling_a_clip_leaves_nothing_behind() {
     let folder = tempfile::tempdir().unwrap();
     let mut value = request(folder.path(), "https://example.test/cancel", false);
+    value.options.codec_preference = Some(CodecPreference::Vp9);
     value.options.clip = Some(ClipOptions {
         start_seconds: 1.0,
         duration_seconds: 2.0,
