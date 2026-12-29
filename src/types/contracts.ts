@@ -173,7 +173,14 @@ export interface DownloadJob {
   outputPath?: string;
   errorCategory?: string;
   errorMessage?: string;
-  diagnostics: string[];
+  /** null means the initial snapshot deferred a nonempty diagnostic log. */
+  diagnostics: string[] | null;
+}
+
+/** What a batch removal did with one download; "kept" has to be removed on its own. */
+export interface RemovalResult {
+  jobId: string;
+  outcome: "removed" | "missing" | "running" | "kept";
 }
 
 /** Highlight color for primary buttons, progress, switches, and focus rings. */
@@ -256,7 +263,6 @@ export interface AppSnapshot {
   settings: AppSettings;
   queue: DownloadJob[];
   history: DownloadJob[];
-  dependencies: DependencyInfo[];
   hardwareAcceleration: HardwareAccelerationInfo;
   queuePaused: boolean;
 }

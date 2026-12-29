@@ -528,7 +528,7 @@ impl JobStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct DownloadJob {
+pub struct DownloadJob<D = Vec<String>> {
     pub id: String,
     pub request: DownloadRequest,
     pub title: Option<String>,
@@ -540,7 +540,31 @@ pub struct DownloadJob {
     pub output_path: Option<String>,
     pub error_category: Option<String>,
     pub error_message: Option<String>,
-    pub diagnostics: Vec<String>,
+    pub diagnostics: D,
+}
+
+/// Only the initial list can defer saved lines (null). An empty array means
+/// there is nothing to fetch. Writes and live events still require full jobs.
+pub type SnapshotJob = DownloadJob<Option<Vec<String>>>;
+
+/// What a batch removal did with one download.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemovalOutcome {
+    Removed,
+    /// It was already gone.
+    Missing,
+    Running,
+    /// Stopped, or in a state this version doesn't know: it has to be removed on
+    /// its own, which also cleans up partial files.
+    Kept,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalResult {
+    pub job_id: String,
+    pub outcome: RemovalOutcome,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -732,9 +756,8 @@ impl HardwareAccelerationInfo {
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
     pub settings: AppSettings,
-    pub queue: Vec<DownloadJob>,
-    pub history: Vec<DownloadJob>,
-    pub dependencies: Vec<DependencyInfo>,
+    pub queue: Vec<SnapshotJob>,
+    pub history: Vec<SnapshotJob>,
     pub hardware_acceleration: HardwareAccelerationInfo,
     pub queue_paused: bool,
 }

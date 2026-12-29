@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useState, type Ref } from "react";
 import {
   FileAudio,
   FileVideo,
@@ -63,6 +63,10 @@ function Thumbnail({ job }: { job: DownloadJob }) {
  */
 export const JobRow = memo(function JobRow({
   job,
+  ref,
+  position,
+  total,
+  onFocus,
   selected,
   picking = false,
   onSelect,
@@ -71,6 +75,10 @@ export const JobRow = memo(function JobRow({
   onRemove,
 }: {
   job: DownloadJob;
+  ref?: Ref<HTMLLIElement>;
+  position?: number;
+  total?: number;
+  onFocus?: (id: string) => void;
   selected: boolean;
   /** Rows are being picked together, so each one reports whether it is picked. */
   picking?: boolean;
@@ -94,7 +102,14 @@ export const JobRow = memo(function JobRow({
         : jobMeta(job);
 
   return (
-    <li className={`job-row ${selected ? "job-row--selected" : ""}`}>
+    <li
+      ref={ref}
+      data-job-id={job.id}
+      aria-posinset={position}
+      aria-setsize={total}
+      onFocus={() => onFocus?.(job.id)}
+      className={`job-row ${selected ? "job-row--selected" : ""}`}
+    >
       <button
         type="button"
         className="job-row__select"

@@ -54,14 +54,23 @@
       "x86_64-pc-windows-msvc": {
         "artifacts": [
           {
-            "asset": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-8.1.zip",
-            "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-30-13-34/ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-8.1.zip",
-            "sha256": "682361e32c9631caec09e5d9f09077101c9ed90c14e275f62014fefa6d397990",
+            "asset": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1.zip",
+            "url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-06-30-13-34/ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1.zip",
+            "sha256": "ec51253085a831b517e68cb7a1e46d13fcc8324f5e61ac0b3fd73c56af41ca21",
             "archive": "zip",
             "entries": {
-              "ffmpeg": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-8.1/bin/ffmpeg.exe",
-              "ffprobe": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-8.1/bin/ffprobe.exe"
-            }
+              "ffmpeg": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/ffmpeg.exe",
+              "ffprobe": "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/ffprobe.exe"
+            },
+            "libraries": [
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/avcodec-62.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/avdevice-62.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/avfilter-11.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/avformat-62.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/avutil-60.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/swresample-6.dll",
+              "ffmpeg-n8.1.2-21-gce3c09c101-win64-gpl-shared-8.1/bin/swscale-9.dll"
+            ]
           }
         ]
       },

@@ -182,7 +182,9 @@ jobs:
       - name: Prepare Windows sidecars
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/prepare-sidecars.ps1 -Target '${{ matrix.platform.target }}'
+        run: |
+          ./scripts/test-sidecar-safety.ps1
+          ./scripts/prepare-sidecars.ps1 -Target '${{ matrix.platform.target }}'
       - name: Prepare Unix sidecars
         if: runner.os != 'Windows'
         run: ./scripts/prepare-sidecars.sh '${{ matrix.platform.target }}'

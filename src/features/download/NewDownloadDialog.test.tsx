@@ -118,6 +118,25 @@ describe("NewDownloadDialog", () => {
       useAppStore.setState({ probe: { ...probe, url, ...next } });
     });
 
+  it("works during the engine check and shows one warning if yt-dlp is missing", () => {
+    useAppStore.setState({ dependencies: undefined, probe: undefined, draftUrl: probe.url });
+    render(<NewDownloadDialog />);
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeEnabled();
+    act(() => useAppStore.setState({ probe }));
+    expect(screen.getByRole("button", { name: "Download" })).toBeEnabled();
+    expect(screen.queryByText(/couldn't start/)).not.toBeInTheDocument();
+
+    act(() => useAppStore.setState({ probe: undefined, analyzeError: "yt-dlp is missing" }));
+    expect(screen.getByRole("alert")).toHaveTextContent("yt-dlp is missing");
+    act(() => useAppStore.setState({
+      dependencies: [{ kind: "yt_dlp", status: "missing", source: "not_found" }],
+    }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Analyze" })).toBeDisabled();
+    expect(screen.getByText(/couldn't start/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Open Settings" })).toBeEnabled();
+  });
+
   it("accepts typing immediately after the native dialog opens", async () => {
     const user = userEvent.setup();
     useAppStore.setState({ probe: undefined });

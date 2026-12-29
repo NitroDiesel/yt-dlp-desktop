@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "binaries/avcodec-62.dll": "avcodec-62.dll",
+      "binaries/avdevice-62.dll": "avdevice-62.dll",
+      "binaries/avfilter-11.dll": "avfilter-11.dll",
+      "binaries/avformat-62.dll": "avformat-62.dll",
+      "binaries/avutil-60.dll": "avutil-60.dll",
+      "binaries/swresample-6.dll": "swresample-6.dll",
+      "binaries/swscale-9.dll": "swscale-9.dll"
+    }
+  }
+}
