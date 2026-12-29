@@ -1,11 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { AlertCircle } from "lucide-react";
 import { useAppStore, type PendingRemoval } from "../../app/store";
-import { findJob, isRunning, jobTitle, removableFiles } from "../../lib/jobs";
+import { isRunning, jobTitle, removalSelection, removableFiles } from "../../lib/jobs";
 import { trashName } from "../../lib/platform";
 import { useModalDialog } from "../../lib/useModalDialog";
-import type { DownloadJob } from "../../types/contracts";
 
 function plural(count: number, one: string, many: string) {
   return `${count} ${count === 1 ? one : many}`;
@@ -21,11 +20,13 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
   const { queue, history } = useAppStore(
     useShallow((state) => ({ queue: state.queue, history: state.history })),
   );
-  const listed = jobIds
-    .map((id) => findJob(queue, history, id))
-    .filter((job): job is DownloadJob => job !== undefined);
-  const jobs = listed.filter((job) => !isRunning(job.status));
-  const active = removal.skipped + listed.length - jobs.length;
+  const { jobs, started, files, kept } = useMemo(() => {
+    const { jobs: listed } = removalSelection(queue, history, jobIds);
+    const jobs = listed.filter((job) => !isRunning(job.status));
+    const { files, kept } = removableFiles(jobs, queue, history);
+    return { jobs, started: listed.length - jobs.length, files: files.length, kept };
+  }, [queue, history, jobIds]);
+  const active = removal.skipped + started;
   const removeJobs = useAppStore((state) => state.removeJobs);
   const cancelRemove = useAppStore((state) => state.cancelRemove);
   const dialogRef = useModalDialog();
@@ -43,8 +44,6 @@ export function RemoveDownloadDialog({ removal }: { removal: PendingRemoval }) {
   if (jobs.length === 0) return null;
 
   const single = jobs.length === 1 ? jobs[0] : undefined;
-  const { files: deletable, kept } = removableFiles(jobs, queue, history);
-  const files = deletable.length;
   const keptPlaylists = jobs.some(
     (job) => job.request.isPlaylist && job.status === "completed",
   );

@@ -31,9 +31,11 @@ export default function App() {
   }, [initialize]);
 
   useEffect(() => {
+    // Until the settings arrive, the page keeps the look it was opened with.
+    if (!theme || !accent) return;
     const root = document.documentElement;
-    root.dataset.theme = theme ?? "system";
-    root.dataset.accent = accent ?? "blue";
+    root.dataset.theme = theme;
+    root.dataset.accent = accent;
     root.classList.toggle("reduce-motion", Boolean(reducedMotion));
   }, [accent, reducedMotion, theme]);
 

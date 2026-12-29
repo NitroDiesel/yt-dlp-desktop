@@ -1,6 +1,21 @@
+// @vitest-environment node
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AppSettings, DownloadJob, DownloadRequest, MediaProbe } from "../types/contracts";
 import { attempt, readyToAutoUpdate, useAppStore } from "./store";
+
+// The store reads the sidebar preference at import time. Keep these tests
+// independent of the Node version and its optional on-disk Web Storage.
+vi.hoisted(() => {
+  vi.stubGlobal("localStorage", undefined);
+});
+
+it("can toggle the sidebar when browser storage is unavailable", () => {
+  expect(useAppStore.getState().sidebarCollapsed).toBe(false);
+  useAppStore.getState().toggleSidebar();
+  expect(useAppStore.getState().sidebarCollapsed).toBe(true);
+  useAppStore.getState().toggleSidebar();
+});
 
 const api = vi.hoisted(() => ({
   analyze: vi.fn(),
@@ -127,6 +142,7 @@ describe("Reading a link", () => {
     vi.resetAllMocks();
     api.cancelProbe.mockResolvedValue(undefined);
     useAppStore.setState({
+      dependencies: [{ kind: "yt_dlp", status: "available", source: "bundled" }],
       draftUrl: "",
       probe: undefined,
       isAnalyzing: false,
@@ -210,13 +226,49 @@ describe("Queue order", () => {
     expect(useAppStore.getState().queue[0].status).toBe("downloading");
   });
 
-  it("follows the backend's order after a move without losing live progress", async () => {
-    const live = { ...queued("live"), status: "downloading" as const, progress: { percent: 40 } };
-    useAppStore.setState({ queue: [live, queued("a"), queued("b")] });
-    api.reorderJob.mockResolvedValue([{ ...live, progress: {} }, queued("b"), queued("a")]);
+  it("applies waiting IDs to the latest queue without reviving removals or losing events", async () => {
+    const live = { ...queued("b"), status: "downloading" as const, progress: { percent: 40 } };
+    const running = job("downloading");
+    useAppStore.setState({ queue: [queued("gone"), queued("a"), running, queued("b")] });
+    api.reorderJob.mockImplementationOnce(async () => {
+      useAppStore.setState(({ queue }) => ({ queue: queue.slice(1) }));
+      useAppStore.getState().updateJob(live);
+      useAppStore.getState().updateJob(queued("later"));
+      api.enqueue.mockResolvedValueOnce(queued("now"));
+      await useAppStore.getState().enqueue(request, true);
+      return ["gone", "b", "a"];
+    });
     await useAppStore.getState().reorder("b", "up");
-    expect(order()).toEqual(["live", "b", "a"]);
-    expect(useAppStore.getState().queue[0].progress.percent).toBe(40);
+    expect(order()).toEqual(["now", "b", "downloading", "a", "later"]);
+    expect(useAppStore.getState().queue[1]).toBe(live);
+    expect(useAppStore.getState().queue[2]).toBe(running);
+  });
+
+  it("runs consecutive moves in click order even when the first reply is slow", async () => {
+    const { reorder, updateJob } = useAppStore.getState();
+    updateJob(queued("c"));
+    let finish!: (ids: string[]) => void;
+    api.reorderJob
+      .mockReturnValueOnce(new Promise((resolve) => (finish = resolve)))
+      .mockResolvedValueOnce(["c", "a", "b"]);
+    const first = reorder("c", "up");
+    const second = reorder("c", "up");
+    await Promise.resolve();
+    expect(api.reorderJob).toHaveBeenCalledOnce();
+    finish(["a", "c", "b"]);
+    await Promise.all([first, second]);
+    expect(api.reorderJob).toHaveBeenCalledTimes(2);
+    expect(order()).toEqual(["c", "a", "b"]);
+  });
+
+  it("reports a failed move and still runs the next one", async () => {
+    const { reorder } = useAppStore.getState();
+    api.reorderJob.mockRejectedValueOnce("busy").mockResolvedValueOnce(["b", "a"]);
+    const first = reorder("a", "down");
+    const second = reorder("b", "up");
+    await expect(first).rejects.toBe("busy");
+    await second;
+    expect(order()).toEqual(["b", "a"]);
   });
 
   it("keeps the details of another download open when the list is cleared", async () => {
@@ -253,15 +305,6 @@ describe("Selecting several downloads", () => {
     });
   });
 
-  it.each(["toggle", "range", "all"] as const)("closes details so bulk controls stay accessible (%s)", (mode) => {
-    const { selectJob, pickAll } = useAppStore.getState();
-    selectJob("c");
-    if (mode === "all") pickAll();
-    else selectJob("a", mode);
-    expect(picked()).toContain("c");
-    expect(useAppStore.getState().inspector).toBeNull();
-  });
-
   const picked = () => useAppStore.getState().picked;
 
   it("keeps details open when the current filter has nothing to select", () => {
@@ -280,6 +323,7 @@ describe("Selecting several downloads", () => {
 
     selectJob("a", "toggle");
     expect(picked()).toEqual(["c", "a"]);
+    expect(useAppStore.getState().inspector).toBeNull();
     selectJob("c", "toggle");
     expect(picked()).toEqual(["a"]);
   });
@@ -289,14 +333,17 @@ describe("Selecting several downloads", () => {
     selectJob("d");
     selectJob("b", "range");
     expect(picked()).toEqual(["d", "c", "b"]);
+    expect(useAppStore.getState().inspector).toBeNull();
     selectJob("a", "range");
     expect(picked()).toEqual(["d", "c", "b", "a"]);
   });
 
   it("selects only the rows of the current filter, and a plain click or new filter clears it", () => {
     const { pickAll, selectJob, showDownloads } = useAppStore.getState();
+    selectJob("c");
     pickAll();
     expect(picked()).toEqual(["d", "c", "b", "a"]);
+    expect(useAppStore.getState().inspector).toBeNull();
 
     selectJob("b");
     expect(picked()).toEqual([]);
