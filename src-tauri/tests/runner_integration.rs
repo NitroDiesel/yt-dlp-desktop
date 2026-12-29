@@ -57,11 +57,14 @@ async fn streams_progress_and_final_output_from_controlled_engine() {
 async fn cancellation_stops_a_controlled_engine() {
     let token = CancellationToken::new();
     let cancel = token.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let ready = tokio::spawn(async move {
+        assert!(matches!(
+            receiver.recv().await,
+            Some(RunnerEvent::Diagnostic(line)) if line == "waiting for cancellation"
+        ));
         cancel.cancel();
     });
-    let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
     let outcome = tokio::time::timeout(
         Duration::from_secs(6),
         run_download(
@@ -74,6 +77,7 @@ async fn cancellation_stops_a_controlled_engine() {
     .await
     .expect("cancellation timed out")
     .unwrap();
+    ready.await.unwrap();
     assert!(outcome.cancelled);
 }
 
@@ -89,11 +93,9 @@ async fn classifies_and_redacts_controlled_failures() {
     .await
     .unwrap();
     assert_eq!(outcome.error.as_deref(), Some("rate_limited"));
-    assert!(
-        outcome
-            .diagnostics
-            .iter()
-            .all(|line| !line.contains("private-value"))
+    assert_eq!(
+        outcome.diagnostics,
+        ["ERROR: HTTP Error 429: Too Many Requests token=[redacted]"]
     );
 }
 
@@ -223,7 +225,7 @@ async fn a_retry_looks_up_only_items_without_their_finished_file() {
     std::fs::remove_file(folder.path().join("b.webm")).unwrap();
     std::fs::write(folder.path().join("c.webm"), "").unwrap();
     std::fs::write(folder.path().join("d.webm"), "longer than before").unwrap();
-    store.carry_over(&[FIRST_RUN.into()], RETRY);
+    store.carry_over(FIRST_RUN, RETRY);
     let (retry, lookups) = run_items(&store, RETRY, folder.path(), "new,d,c,b,a,bad,theirs").await;
     assert!(retry.error.is_some());
     assert_eq!(lookups, ["new", "d", "c", "b", "bad", "theirs"]);
@@ -242,7 +244,7 @@ async fn a_run_that_skips_everything_succeeds_with_the_last_file() {
     let data = tempfile::tempdir().unwrap();
     let store = FinishedStore::new(data.path().into());
     run_items(&store, FIRST_RUN, folder.path(), "a,b").await;
-    store.carry_over(&[FIRST_RUN.into()], RETRY);
+    store.carry_over(FIRST_RUN, RETRY);
     let (outcome, lookups) = run_items(&store, RETRY, folder.path(), "a,b").await;
     assert!(lookups.is_empty());
     assert!(outcome.error.is_none());
@@ -259,7 +261,7 @@ async fn an_emptied_playlist_is_not_reported_as_a_skipped_one() {
     let data = tempfile::tempdir().unwrap();
     let store = FinishedStore::new(data.path().into());
     run_items(&store, FIRST_RUN, folder.path(), "a").await;
-    store.carry_over(&[FIRST_RUN.into()], RETRY);
+    store.carry_over(FIRST_RUN, RETRY);
     let (outcome, _) = run_items(&store, RETRY, folder.path(), "").await;
     assert_eq!(outcome.output_path, None);
 }
@@ -270,7 +272,7 @@ async fn items_that_share_an_id_are_all_downloaded_on_a_retry() {
     let data = tempfile::tempdir().unwrap();
     let store = FinishedStore::new(data.path().into());
     run_items(&store, FIRST_RUN, folder.path(), "a").await;
-    store.carry_over(&[FIRST_RUN.into()], RETRY);
+    store.carry_over(FIRST_RUN, RETRY);
     let (outcome, _) = run_items(&store, RETRY, folder.path(), "a,same1,same2").await;
     assert!(outcome.error.is_none());
     assert_eq!(
@@ -303,12 +305,21 @@ async fn invalid_utf8_does_not_stop_the_readers() {
 
 #[tokio::test]
 async fn a_surviving_grandchild_does_not_block_completion() {
-    let args = vec![OsString::from("https://example.test/lingering")];
-    let (outcome, _) = tokio::time::timeout(Duration::from_secs(10), run(&fake_engine(), args))
+    let folder = tempfile::tempdir().unwrap();
+    let args = vec![
+        OsString::from("-P"),
+        folder.path().into(),
+        OsString::from("https://example.test/lingering"),
+    ];
+    // Waiting for one pipe takes up to 4 seconds; both must be waited for at once.
+    let (outcome, _) = tokio::time::timeout(Duration::from_secs(7), run(&fake_engine(), args))
         .await
         .expect("the runner waited for the grandchild");
     assert!(outcome.error.is_none());
-    assert_eq!(outcome.output_path.as_deref(), Some("fixture.webm"));
+    let output = folder.path().join("fixture.webm");
+    assert_eq!(outcome.output_path.as_deref(), output.to_str());
+    // Release the grandchild before Tokio waits for pending pipe reads at shutdown.
+    folder.close().unwrap();
 }
 
 /// The bundled yt-dlp, when the sidecars have been prepared (always in CI).

@@ -13,7 +13,7 @@ Project and exact source: https://github.com/denoland/deno/tree/v2.9.3
 License: https://github.com/denoland/deno/blob/v2.9.3/LICENSE.md
 The complete license is included as DENO_LICENSE.md.
 
-FFmpeg and FFprobe 8.1.2
+FFmpeg and FFprobe 8.1.2, with the FFmpeg libraries they load on Windows
 Copyright the FFmpeg developers and respective external-library authors.
 Licensed as GPL-3.0-or-later for the selected GPL builds.
 Exact binaries, checksums, corresponding source revisions, build scripts, and

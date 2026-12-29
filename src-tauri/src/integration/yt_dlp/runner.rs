@@ -151,8 +151,7 @@ async fn run_once(
             None
         }
     };
-    drain(pid, stdout_task).await;
-    drain(pid, stderr_task).await;
+    tokio::join!(drain(pid, stdout_task), drain(pid, stderr_task));
 
     let Some(status) = status else {
         if let Some(folder) = &staging {
@@ -182,12 +181,24 @@ async fn run_once(
             folder.remove_if_empty().await;
         }
     }
+    let current = if let Some(items) = plan
+        .finished
+        .clone()
+        .filter(|items| items.skip_list().is_some())
+    {
+        tokio::task::spawn_blocking(move || items.still_current())
+            .await
+            .unwrap_or(false)
+    } else {
+        true
+    };
     let mut outcome = log.outcome(false, error);
     let state = log.lock();
     // A run without any result, such as a playlist that is now empty, is judged
     // without the list as well.
     let trusted = skip_list.is_none()
-        || !state.ambiguous_item
+        || current
+            && !state.ambiguous_item
             && (outcome.error.is_some() || !state.outputs.is_empty() || state.skipped.is_some());
     if outcome.error.is_none() && outcome.output_path.is_none() {
         outcome.output_path = state
@@ -240,6 +251,8 @@ impl Log {
         };
         if let Some(file) = finished.skipped_file(line) {
             self.lock().skipped = Some(file);
+        } else if line.ends_with("has already been recorded in the archive") {
+            self.lock().ambiguous_item = true;
         }
         true
     }

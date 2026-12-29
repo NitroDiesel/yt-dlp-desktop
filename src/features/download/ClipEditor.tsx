@@ -48,6 +48,8 @@ function ClipPreview({
   const bounds = useRef({ start, end });
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
+  // The stream can't reach the chosen start. Another start may still work.
+  const [unreachable, setUnreachable] = useState(false);
   const portrait = (preview.height ?? 0) > (preview.width ?? 0);
 
   function showTime(seconds: number) {
@@ -62,6 +64,11 @@ function ClipPreview({
     showTime(seconds);
   }
 
+  function loop(video: HTMLVideoElement) {
+    const { start: from, end: to } = bounds.current;
+    if (!video.paused && !video.seeking && video.currentTime >= to) video.currentTime = from;
+  }
+
   // Scrub to whichever edge moved; playback restarts from the start.
   useEffect(() => {
     const previous = bounds.current;
@@ -69,6 +76,7 @@ function ClipPreview({
     const video = videoRef.current;
     if (!video || video.readyState === 0) return;
     if (end !== previous.end && start === previous.start) {
+      setPlaying(false);
       video.pause();
       seek(end);
     } else if (start !== previous.start) {
@@ -85,8 +93,7 @@ function ClipPreview({
     const tick = () => {
       const video = videoRef.current;
       if (!video) return;
-      const { start: from, end: to } = bounds.current;
-      if (video.currentTime >= to || video.currentTime < from - 0.25) video.currentTime = from;
+      loop(video);
       showTime(video.currentTime);
       frame = requestAnimationFrame(tick);
     };
@@ -115,39 +122,70 @@ function ClipPreview({
     if (!video.paused) return video.pause();
     const { start: from, end: to } = bounds.current;
     if (video.currentTime < from || video.currentTime >= to) seek(from);
+    play(video);
+  }
+
+  function play(video: HTMLVideoElement) {
     void video.play().catch((error: unknown) => {
       // Pausing before enough has loaded rejects play(); the site is not at fault.
       if (!(error instanceof DOMException && error.name === "AbortError")) setFailed(true);
     });
   }
 
-  if (failed) {
-    return <p className="clip__preview-note">This site doesn't allow a preview here. The clip still downloads.</p>;
-  }
+  const note = (
+    <p className="clip__preview-note">This site doesn't allow a preview here. The clip still downloads.</p>
+  );
+  if (failed) return note;
 
   return (
-    <div className={`clip__frame ${portrait ? "clip__frame--portrait" : ""}`}>
-      <video
-        ref={videoRef}
-        poster={poster}
-        preload="metadata"
-        playsInline
-        aria-label="Clip preview"
-        onClick={toggle}
-        onLoadedMetadata={() => seek(bounds.current.start)}
-        onPlay={() => setPlaying(true)}
-        onPause={() => setPlaying(false)}
-        onError={() => setFailed(true)}
-      />
-      <button
-        type="button"
-        className={`clip__play ${playing ? "clip__play--playing" : ""}`}
-        aria-label={playing ? "Pause preview" : "Play preview"}
-        onClick={toggle}
-      >
-        {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
-      </button>
-    </div>
+    <>
+      {unreachable && note}
+      <div className={`clip__frame ${portrait ? "clip__frame--portrait" : ""}`} hidden={unreachable}>
+        <video
+          ref={videoRef}
+          poster={poster}
+          preload="metadata"
+          playsInline
+          aria-label="Clip preview"
+          onClick={toggle}
+          onLoadedMetadata={() => seek(bounds.current.start)}
+          // A minimized window can play on without animation frames.
+          onTimeUpdate={({ currentTarget }) => loop(currentTarget)}
+          onPlay={() => setPlaying(true)}
+          onPause={({ currentTarget }) => {
+            // At the end of the source, pause fires just before ended.
+            if (!currentTarget.ended) setPlaying(false);
+          }}
+          onEnded={({ currentTarget }) => {
+            if (!playing) return;
+            seek(bounds.current.start);
+            play(currentTarget);
+          }}
+          onSeeked={({ currentTarget }) => {
+            if (currentTarget.seeking) return;
+            // A server without range support can send every seek back to zero, and
+            // the preview stream can be shorter than the video.
+            const { start: from } = bounds.current;
+            const missed =
+              currentTarget.duration <= from || currentTarget.currentTime < from - 0.25;
+            if (missed) {
+              setPlaying(false);
+              currentTarget.pause();
+            }
+            setUnreachable(missed);
+          }}
+          onError={() => setFailed(true)}
+        />
+        <button
+          type="button"
+          className={`clip__play ${playing ? "clip__play--playing" : ""}`}
+          aria-label={playing ? "Pause preview" : "Play preview"}
+          onClick={toggle}
+        >
+          {playing ? <Pause aria-hidden="true" /> : <Play aria-hidden="true" />}
+        </button>
+      </div>
+    </>
   );
 }
 

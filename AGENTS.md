@@ -31,9 +31,20 @@ A fresh installation must be ready to use. yt-dlp, Deno, FFmpeg, and FFprobe shi
 - Keep bundled dependency versions and checksums in `packaging/components.json`; never commit downloaded sidecar binaries.
 - Update Tauri on both sides together: the `tauri` crate with `@tauri-apps/api` and `@tauri-apps/cli`, and each `tauri-plugin-*` crate with its `@tauri-apps/plugin-*` package, each pair on the same minor version. Dependabot proposes the two sides in separate pull requests.
 
+## Build and CI cost
+
+A debug build folder takes about 3 GB and grows with stale files. A push to a pull request builds the app on GitHub again unless the whole pull request touches only the frontend or documentation, and macOS runners are often in short supply.
+
+- Reuse one Cargo target folder across worktrees and sessions. If the drive is short on space, set `CARGO_TARGET_DIR` to a folder on another drive and delete it when the work is done. Don't put it in the system temp folder, where cleanup can delete files during a build. Leave incremental builds on: `CARGO_INCREMENTAL=0` makes every rebuild two to three times slower.
+- While editing, run only the tests for what you changed: `pnpm exec vitest run <file>` or `cargo test --manifest-path src-tauri/Cargo.toml --all-features --lib <name>`. Run every README check once, before opening the pull request.
+- Run one Cargo build at a time. Give subagents reading or editing work and build once after combining their changes.
+- Push finished commits together instead of one at a time.
+- A macOS job cancelled after about 15 minutes with no steps never got a runner. Re-run it with `gh run rerun <run-id> --failed`, not the whole workflow.
+- Start Package smoke by hand only for packaging, release build or dependency changes. It already runs on every push to `main`.
+
 ## Completion criteria
 
-Before proposing a merge, run every check in the README and add a regression test for changed behavior. Packaging changes also require sidecar verification and package smoke coverage on each supported target.
+Before proposing a merge, run every check in the README and add a regression test for changed behavior. Packaging changes also require sidecar verification and package smoke coverage on each supported target. Wait for GitHub checks with `node scripts/ci-wait.mjs <pull request, commit or tag>...` instead of writing a polling loop.
 
 Keep the versions in `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock`, and `src-tauri/tauri.conf.json` aligned. A release is complete only after the pull request is merged, the tag points to `main`, the release workflow succeeds, the release is stable rather than a prerelease, and its public installers, checksums, and provenance are present.
 

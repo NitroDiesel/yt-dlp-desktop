@@ -3,16 +3,16 @@ use std::{
     sync::Arc,
 };
 
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::{
     application::{AppService, AppUpdateInfo, validate_downloaded_file},
     domain::{
         AppSettings, AppSnapshot, DependencyInfo, DownloadJob, DownloadRequest,
-        HardwareAccelerationInfo, MediaProbe,
+        HardwareAccelerationInfo, MediaProbe, RemovalResult,
     },
     error::{AppError, AppResult},
-    platform,
+    platform, window,
 };
 
 #[tauri::command]
@@ -64,6 +64,13 @@ pub async fn remove_queue_job(
     service.remove_from_queue(&job_id).await
 }
 #[tauri::command]
+pub async fn remove_unstopped_jobs(
+    service: State<'_, Arc<AppService>>,
+    job_ids: Vec<String>,
+) -> AppResult<Vec<RemovalResult>> {
+    service.remove_unstopped(&job_ids).await
+}
+#[tauri::command]
 pub async fn clear_completed_jobs(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.clear_completed().await
 }
@@ -72,12 +79,11 @@ pub async fn reorder_job(
     service: State<'_, Arc<AppService>>,
     job_id: String,
     direction: String,
-) -> AppResult<Vec<DownloadJob>> {
+) -> AppResult<Vec<String>> {
     if !matches!(direction.as_str(), "up" | "down") {
         return Err(AppError::Validation("Invalid queue direction".into()));
     }
-    service.db.reorder(&job_id, &direction).await?;
-    service.db.queue().await
+    service.db.reorder(&job_id, &direction).await
 }
 #[tauri::command]
 pub async fn set_queue_paused(service: State<'_, Arc<AppService>>, paused: bool) -> AppResult<()> {
@@ -85,10 +91,13 @@ pub async fn set_queue_paused(service: State<'_, Arc<AppService>>, paused: bool)
 }
 #[tauri::command]
 pub async fn save_settings(
+    app: AppHandle,
     service: State<'_, Arc<AppService>>,
     settings: AppSettings,
 ) -> AppResult<AppSettings> {
-    service.inner().clone().save_settings(settings).await
+    let saved = service.inner().clone().save_settings(settings).await?;
+    window::repaint(&app, &saved.theme);
+    Ok(saved)
 }
 #[tauri::command]
 pub async fn remember_download_directory(
@@ -108,7 +117,7 @@ pub async fn refresh_dependencies(
     Ok(service.dependencies().await)
 }
 #[tauri::command]
-pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<Vec<DependencyInfo>> {
+pub async fn update_engine(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.update_engine().await
 }
 #[tauri::command]
@@ -127,6 +136,13 @@ pub async fn check_app_update(
 #[tauri::command]
 pub async fn install_app_update(service: State<'_, Arc<AppService>>) -> AppResult<()> {
     service.inner().install_app_update().await
+}
+#[tauri::command]
+pub async fn job_diagnostics(
+    service: State<'_, Arc<AppService>>,
+    job_id: uuid::Uuid,
+) -> AppResult<Vec<String>> {
+    service.db.job_diagnostics(job_id).await
 }
 #[tauri::command]
 pub async fn remove_history_entry(
@@ -167,7 +183,7 @@ pub async fn reveal_job_output(
     job_id: String,
 ) -> AppResult<()> {
     let path = validated_output(&service, &job_id).await?;
-    platform::open_path(containing_directory(&path)?).await
+    platform::reveal_path(&path, containing_directory(&path)?).await
 }
 
 fn containing_directory(path: &Path) -> AppResult<&Path> {

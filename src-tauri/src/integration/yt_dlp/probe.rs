@@ -87,7 +87,7 @@ pub async fn probe(
             Err("Analysis timed out")
         }
     };
-    let (stdout, stderr) = (drain(pid, stdout_task).await, drain(pid, stderr_task).await);
+    let (stdout, stderr) = tokio::join!(drain(pid, stdout_task), drain(pid, stderr_task));
     let status = status.map_err(|message| AppError::Analysis(message.into()))?;
     let unfinished = || AppError::Analysis("yt-dlp did not finish its output".into());
     let (stdout, stdout_truncated) = stdout.ok_or_else(unfinished)??;

@@ -2,7 +2,7 @@
 //!
 //! yt-dlp notices an existing file only after looking the item up again, which
 //! takes seconds per item. So each finished item is noted in a small file per
-//! job, and a later run of the same request hands yt-dlp a temporary list
+//! job, and an explicit retry of that job hands yt-dlp a temporary list
 //! (`--download-archive`) of the items whose files are still there, unchanged.
 //! Everything uncertain is left off the list and runs as if there were none.
 
@@ -71,6 +71,8 @@ struct Stamp {
     size: u64,
     /// Nanoseconds since 1970.
     modified: u64,
+    // Copying a replacement can preserve both length and modification time.
+    identity: FileIdentity,
 }
 
 pub struct FinishedStore {
@@ -117,15 +119,11 @@ impl FinishedStore {
         Some(self.dir.join(format!("{job_id}.jsonl")))
     }
 
-    /// Starts `job_id` with what the first of `earlier` that has a record
-    /// finished. The caller passes only jobs with an identical request.
-    pub fn carry_over(&self, earlier: &[String], job_id: &str) {
-        let source = earlier
-            .iter()
-            .filter_map(|id| self.record(id))
-            .find(|path| {
-                fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_RECORD_BYTES)
-            });
+    /// A retry inherits only the selected job's own record.
+    pub fn carry_over(&self, previous: &str, job_id: &str) {
+        let source = self.record(previous).filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() <= MAX_RECORD_BYTES)
+        });
         // Another scheduling pass may have started writing the new record.
         // Never truncate it, even if the older job was still finishing.
         if let (Some(source), Some(target)) = (source, self.record(job_id))
@@ -172,7 +170,7 @@ impl FinishedStore {
             skip: SkipList::write(record.with_extension("skip"), &present),
             skippable: present
                 .into_iter()
-                .filter_map(|item| Some((item.key.split_once(' ')?.1.to_owned(), item.file)))
+                .filter_map(|item| Some((item.key.split_once(' ')?.1.to_owned(), item)))
                 .collect(),
             record,
             destination,
@@ -186,8 +184,8 @@ pub struct FinishedItems {
     record: PathBuf,
     destination: PathBuf,
     skip: Option<SkipList>,
-    /// Item ID to file name, for everything on the skip list.
-    skippable: HashMap<String, String>,
+    /// The original file for each ID, before yt-dlp extends the archive.
+    skippable: HashMap<String, FinishedItem>,
 }
 
 impl FinishedItems {
@@ -201,7 +199,14 @@ impl FinishedItems {
             .strip_suffix("has already been recorded in the archive")?
             .strip_prefix("[download] ")?
             .split_once(": ")?;
-        Some(self.destination.join(self.skippable.get(id)?))
+        Some(self.destination.join(&self.skippable.get(id)?.file))
+    }
+
+    /// A shared folder can change while yt-dlp is still processing the list.
+    pub fn still_current(&self) -> bool {
+        self.skippable
+            .values()
+            .all(|item| stamp(&self.destination, &item.file) == Some(item.stamp))
     }
 
     /// The same job without skipping anything.
@@ -296,12 +301,24 @@ fn still_present(record: &Path, destination: &Path) -> Vec<FinishedItem> {
             }
         }
     }
-    let changed = items
-        .iter()
-        .filter(|item| stamp(destination, &item.file) != Some(item.stamp))
-        .map(|item| item.key.clone())
-        .collect::<HashSet<_>>();
-    items.retain(|item| !changed.contains(&item.key) && !item.key.chars().any(char::is_control));
+    // The skip message only contains the ID. Don't infer which file was
+    // skipped if multiple files or extractors share that ID.
+    let mut ids = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for item in &items {
+        if let Some((_, id)) = item.key.split_once(' ')
+            && !ids.insert(id)
+        {
+            ambiguous.insert(id.to_owned());
+        }
+    }
+    items.retain(|item| {
+        item.key
+            .split_once(' ')
+            .is_some_and(|(_, id)| !ambiguous.contains(id))
+            && !item.key.chars().any(char::is_control)
+            && stamp(destination, &item.file) == Some(item.stamp)
+    });
     items
 }
 
@@ -314,9 +331,11 @@ fn stamp(destination: &Path, file: &str) -> Option<Stamp> {
     ) {
         return None;
     }
-    let metadata = fs::symlink_metadata(destination.join(file)).ok()?;
+    let path = destination.join(file);
+    let (metadata, identity) = identify(&path)?;
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     (metadata.is_file() && metadata.len() > 0).then_some(Stamp {
+        identity,
         size: metadata.len(),
         modified: modified.as_nanos().try_into().ok()?,
     })
@@ -358,6 +377,64 @@ fn one_fixed_file_per_item(request: &DownloadRequest, settings: &AppSettings) ->
             || options.write_info_json
             || options.write_comments
             || options.write_link)
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64, i64, i64);
+
+#[cfg(unix)]
+fn identify(path: &Path) -> Option<(fs::Metadata, FileIdentity)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    let identity = (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec());
+    Some((meta, identity))
+}
+
+#[cfg(windows)]
+type FileIdentity = (u64, [u8; 16], i64);
+
+#[cfg(windows)]
+fn identify(path: &Path) -> Option<(fs::Metadata, FileIdentity)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
+        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let mut id = FILE_ID_INFO::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the handle stays open and both writable buffers have the type
+    // and size required by their information class.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            (&raw mut id).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        ) != 0
+            && GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&raw mut basic).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+    };
+    if !ok || basic.ChangeTime == 0 || id.FileId.Identifier == [0; 16] {
+        return None;
+    }
+    Some((
+        file.metadata().ok()?,
+        (
+            id.VolumeSerialNumber,
+            id.FileId.Identifier,
+            basic.ChangeTime,
+        ),
+    ))
 }
 
 #[cfg(test)]
@@ -465,14 +542,41 @@ mod tests {
     }
 
     #[test]
-    fn an_item_with_several_files_needs_all_of_them() {
+    fn replacing_a_file_and_preserving_its_modified_time_requires_a_lookup() {
+        let fixture = Fixture::new();
+        let run = fixture.begin(JOB);
+        fixture.finish(&run, "a", "a.mp4");
+        let path = fixture.folder.path().join("a.mp4");
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::rename(&path, path.with_extension("old")).unwrap();
+        fs::write(&path, "other").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert!(fixture.skipped().is_empty());
+    }
+
+    #[test]
+    fn an_ambiguous_id_is_never_skipped() {
         let fixture = Fixture::new();
         let run = fixture.begin(JOB);
         fixture.finish(&run, "a", "a1.mp4");
         fixture.finish(&run, "a", "a2.mp4");
-        assert_eq!(fixture.skipped(), ["site a"]);
-        fs::remove_file(fixture.folder.path().join("a1.mp4")).unwrap();
+
         assert!(fixture.skipped().is_empty());
+    }
+
+    #[test]
+    fn changing_a_shared_file_during_the_run_invalidates_the_skip_list() {
+        let fixture = Fixture::new();
+        fixture.finish(&fixture.begin(JOB), "a", "a.mp4");
+        let run = fixture.begin(JOB);
+        assert!(run.skip_list().is_some() && run.still_current());
+        fs::remove_file(fixture.folder.path().join("a.mp4")).unwrap();
+        assert!(!run.still_current());
     }
 
     #[test]
@@ -489,10 +593,14 @@ mod tests {
 
         let outside = fixture.data.path().join("outside.mp4");
         fs::write(&outside, "media").unwrap();
-        let modified = stamp(fixture.data.path(), "outside.mp4").unwrap().modified;
+        let stamp = stamp(fixture.data.path(), "outside.mp4").unwrap();
         for file in ["../outside.mp4", outside.to_str().unwrap(), "", "."] {
-            let line =
-                serde_json::json!({"key": "site x", "file": file, "size": 5, "modified": modified});
+            let line = serde_json::to_value(FinishedItem {
+                key: "site x".into(),
+                file: file.into(),
+                stamp,
+            })
+            .unwrap();
             fs::write(&record, line.to_string()).unwrap();
             assert!(fixture.skipped().is_empty(), "{file}");
         }
@@ -581,7 +689,7 @@ mod tests {
         let run = fixture.begin(JOB);
         fixture.finish(&run, "a", "a.mp4");
         let store = FinishedStore::new(fixture.data.path().into());
-        store.carry_over(&["not-a-job".into(), JOB.into()], RETRY);
+        store.carry_over(JOB, RETRY);
         let retry = fixture.begin(RETRY);
         let list = retry.skip_list().unwrap().to_owned();
         assert!(list.is_file());
@@ -613,7 +721,7 @@ mod tests {
         fixture.finish(&fixture.begin(JOB), "a", "a.mp4");
         let before = store.recorded_jobs();
         fixture.finish(&fixture.begin(RETRY), "b", "b.mp4");
-        store.carry_over(&[JOB.into()], RETRY);
+        store.carry_over(JOB, RETRY);
         for id in before {
             store.forget(&id);
         }

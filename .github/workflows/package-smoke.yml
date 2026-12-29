@@ -55,6 +55,8 @@ jobs:
         with:
           workspaces: src-tauri
           key: package-${{ matrix.target }}
+          # PR caches are confined to their merge ref and compete with main.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       - name: Prepare Windows sidecars
         if: runner.os == 'Windows'
@@ -84,8 +86,11 @@ jobs:
           $installer = Get-ChildItem "src-tauri/target/${{ matrix.target }}/release/bundle/nsis" -Filter *.exe | Select-Object -First 1
           if (-not $installer) { throw "NSIS installer was not created." }
           $listing = (& 7z l $installer.FullName 2>&1) -join "`n"
-          foreach ($binary in @("yt-dlp.exe", "deno.exe", "ffmpeg.exe", "ffprobe.exe")) {
-            if ($listing -notmatch [regex]::Escape($binary)) {
+          $components = Get-Content -Raw packaging/components.json | ConvertFrom-Json
+          $libraries = @($components.ffmpeg.targets.'${{ matrix.target }}'.artifacts.libraries | Split-Path -Leaf)
+          if ($libraries.Count -eq 0) { throw "packaging/components.json lists no FFmpeg DLLs." }
+          foreach ($binary in @("yt-dlp.exe", "deno.exe", "ffmpeg.exe", "ffprobe.exe") + $libraries) {
+            if ($listing -notmatch "(?m)\s$([regex]::Escape($binary))\s*$") {
               throw "NSIS installer does not contain $binary."
             }
           }
@@ -140,6 +145,8 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: yt-dlp-desktop-${{ matrix.target }}
+          # All installers are already compressed.
+          compression-level: 0
           path: |
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
             src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg

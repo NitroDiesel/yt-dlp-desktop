@@ -23,7 +23,7 @@ use super::updates::{AppUpdateInfo, AppUpdates};
 use crate::{
     domain::{
         AppSettings, AppSnapshot, DependencyInfo, DownloadJob, DownloadProgress, DownloadRequest,
-        HardwareAccelerationInfo, JobStatus, MediaProbe,
+        HardwareAccelerationInfo, JobStatus, MediaProbe, RemovalOutcome, RemovalResult,
     },
     error::{AppError, AppResult},
     integration::{
@@ -55,8 +55,6 @@ pub struct AppService {
     /// The running analysis, tagged so a superseded one never clears its successor.
     probe_cancel: Mutex<Option<(u64, CancellationToken)>>,
     probe_generation: AtomicU64,
-    /// Tool version checks spawn processes; they run once and on explicit refresh.
-    dependency_cache: RwLock<Option<Vec<DependencyInfo>>>,
     /// GPU detection runs several test encodes, so it is cached per FFmpeg binary
     /// and started only when something needs the answer.
     hardware_cache: RwLock<Option<HardwareCache>>,
@@ -126,7 +124,7 @@ impl AppService {
         db.tidy().await?;
         let queue_paused = db.state(QUEUE_PAUSED).await?.as_deref() == Some("true");
         let mut settings = db.settings().await?;
-        if restore_last_download_directory(&mut settings).await {
+        if restore_last_download_directory(&mut settings, is_folder).await {
             db.save_settings(&settings).await?;
         }
         let executable = std::env::current_exe().map_err(|error| {
@@ -148,7 +146,6 @@ impl AppService {
             scheduler: Mutex::new(()),
             probe_cancel: Mutex::new(None),
             probe_generation: AtomicU64::new(0),
-            dependency_cache: RwLock::new(None),
             hardware_cache: RwLock::new(None),
             hardware_probe: Mutex::new(()),
             engine_update: Mutex::new(()),
@@ -158,23 +155,15 @@ impl AppService {
         }))
     }
 
-    /// Initial state for the UI. GPU detection is reported as `checking` until
-    /// a client asks for it, so launching the app never waits on test encodes.
+    /// Only persisted state. Even resolving a custom tool path can block on a
+    /// disconnected drive, so the UI requests tool and GPU checks separately.
     pub async fn snapshot(&self) -> AppResult<AppSnapshot> {
         let settings = self.settings.read().await.clone();
-        let dependencies =
-            cached_or_load(&self.dependency_cache, self.inspect_dependencies()).await;
-        let ffmpeg = self.dependencies.resolve_ffmpeg(&settings);
-        let hardware_acceleration = self
-            .cached_hardware(&ffmpeg)
-            .await
-            .unwrap_or_else(HardwareAccelerationInfo::checking);
         Ok(AppSnapshot {
             settings,
-            queue: self.db.queue().await?,
-            history: self.db.history().await?,
-            dependencies,
-            hardware_acceleration,
+            queue: self.db.snapshot_queue().await?,
+            history: self.db.snapshot_history().await?,
+            hardware_acceleration: HardwareAccelerationInfo::checking(),
             queue_paused: self.queue_paused.load(Ordering::SeqCst),
         })
     }
@@ -224,18 +213,18 @@ impl AppService {
     /// missing, one at a time. Failures stay quiet; the list falls back to the
     /// site's image, then to the file icon.
     async fn sync_thumbnails(&self) {
-        let (Ok(queue), Ok(history)) = (self.db.queue().await, self.db.history().await) else {
+        let Ok(mut sources) = self.db.listed_thumbnails().await else {
             return;
         };
-        let jobs: Vec<DownloadJob> = queue.into_iter().chain(history).collect();
-        let keep = jobs.iter().map(|job| job.id.clone()).collect();
+        let keep = sources.iter().map(|(id, _)| id.clone()).collect();
         self.thumbnails.prune(&keep).await;
+        drop(keep);
+        // Release cached URLs before the first potentially slow network request.
+        sources.retain(|(id, url)| url.is_some() && !self.thumbnails.has(id));
         let proxy = self.settings.read().await.proxy.clone();
-        for job in &jobs {
-            if let Some(url) = job.request.thumbnail.as_deref()
-                && !self.thumbnails.has(&job.id)
-            {
-                let _ = self.thumbnails.fetch(&job.id, url, proxy.as_deref()).await;
+        for (id, url) in sources {
+            if let Some(url) = url {
+                let _ = self.thumbnails.fetch(&id, &url, proxy.as_deref()).await;
             }
         }
     }
@@ -269,12 +258,14 @@ impl AppService {
         {
             return;
         }
-        let _ = self.update_engine().await;
+        if self.update_engine().await.is_ok() {
+            // The window re-checks its current paths, even if they changed during the update.
+            let _ = self.app.emit("dependencies-changed", ());
+        }
     }
 
-    /// Updates the app's own copy of yt-dlp through yt-dlp's checksum-verified
-    /// updater, then re-checks every tool and tells the UI.
-    pub async fn update_engine(&self) -> AppResult<Vec<DependencyInfo>> {
+    /// Updates the app's own copy of yt-dlp through its checksum-verified updater.
+    pub async fn update_engine(&self) -> AppResult<()> {
         let _updating = self.engine_update.lock().await;
         let settings = self.settings.read().await.clone();
         if settings.yt_dlp_path.is_some() {
@@ -285,9 +276,7 @@ impl AppService {
         self.dependencies
             .update_yt_dlp(settings.proxy.as_deref())
             .await?;
-        let dependencies = self.dependencies().await;
-        let _ = self.app.emit("dependencies-changed", &dependencies);
-        Ok(dependencies)
+        Ok(())
     }
 
     /// Looks for a newer yt-dlp Desktop release, through the configured proxy.
@@ -377,9 +366,20 @@ impl AppService {
     /// the file's own.
     pub async fn enqueue(
         self: &Arc<Self>,
+        request: DownloadRequest,
+        start_immediately: bool,
+        title: Option<String>,
+    ) -> AppResult<DownloadJob> {
+        self.enqueue_inner(request, start_immediately, title, None)
+            .await
+    }
+
+    async fn enqueue_inner(
+        self: &Arc<Self>,
         mut request: DownloadRequest,
         start_immediately: bool,
         title: Option<String>,
+        retry_of: Option<&str>,
     ) -> AppResult<DownloadJob> {
         // Only shown as an image; anything but a plain https link is dropped.
         request.thumbnail = request
@@ -447,12 +447,14 @@ impl AppService {
             error_message: None,
             diagnostics: vec![],
         };
-        self.db.insert_job(&job, start_immediately).await?;
-        if job.request.is_playlist
-            && !self.finished_items.is_empty()
-            && let Ok(earlier) = self.db.same_request(&job).await
-        {
-            self.finished_items.carry_over(&earlier, &job.id);
+        // A new request always looks up current formats and metadata. Only Retry
+        // reuses work, and only from the exact stopped job the user picked.
+        if let Some(previous) = retry_of.filter(|_| job.request.is_playlist) {
+            let _guard = self.scheduler.lock().await;
+            self.db.insert_job(&job, start_immediately).await?;
+            self.finished_items.carry_over(previous, &job.id);
+        } else {
+            self.db.insert_job(&job, start_immediately).await?;
         }
         if let Some(url) = job.request.thumbnail.clone() {
             let service = self.clone();
@@ -757,7 +759,8 @@ impl AppService {
                 "Only stopped or failed jobs can be retried".into(),
             ));
         }
-        self.enqueue(original.request, true, original.title).await
+        self.enqueue_inner(original.request, true, original.title, Some(id))
+            .await
     }
 
     /// Takes a download off the queue list. A running one must be stopped first;
@@ -783,6 +786,13 @@ impl AppService {
         self.db.clear_completed().await?;
         self.prune_finished_items().await;
         Ok(())
+    }
+
+    /// Takes completed and waiting downloads off every list at once. A waiting one
+    /// can't start meanwhile, and no files are touched.
+    pub async fn remove_unstopped(&self, ids: &[String]) -> AppResult<Vec<RemovalResult>> {
+        let _guard = self.scheduler.lock().await;
+        remove_unstopped(&self.db, &self.finished_items, ids).await
     }
 
     /// Takes a download off the history list.
@@ -828,18 +838,20 @@ impl AppService {
         }
         Ok(())
     }
-    pub async fn save_settings(self: &Arc<Self>, settings: AppSettings) -> AppResult<AppSettings> {
+    pub async fn settings(&self) -> AppSettings {
+        self.settings.read().await.clone()
+    }
+
+    pub async fn save_settings(
+        self: &Arc<Self>,
+        mut settings: AppSettings,
+    ) -> AppResult<AppSettings> {
         validate_settings(&settings)?;
         let mut current = self.settings.write().await;
+        preserve_pending_folders(&mut settings, &current);
         self.db.save_settings(&settings).await?;
-        let tools_changed = current.yt_dlp_path != settings.yt_dlp_path
-            || current.ffmpeg_path != settings.ffmpeg_path
-            || current.deno_path != settings.deno_path;
         *current = settings.clone();
         drop(current);
-        if tools_changed {
-            self.dependency_cache.write().await.take();
-        }
         self.clone().schedule().await?;
         Ok(settings)
     }
@@ -872,14 +884,7 @@ impl AppService {
         *current = settings.clone();
         Ok(settings)
     }
-    /// Re-checks every tool and refreshes the cached result.
     pub async fn dependencies(&self) -> Vec<DependencyInfo> {
-        let dependencies = self.inspect_dependencies().await;
-        *self.dependency_cache.write().await = Some(dependencies.clone());
-        dependencies
-    }
-
-    async fn inspect_dependencies(&self) -> Vec<DependencyInfo> {
         let settings = self.settings.read().await.clone();
         self.dependencies.inspect_all(&settings).await
     }
@@ -926,22 +931,6 @@ impl AppService {
             let _ = self.app.emit("download-job-changed", job);
         }
     }
-}
-
-/// Returns the cached value, or runs `load` and caches its result. The read
-/// guard is released before the write lock is taken; holding it across the
-/// load (as a `match` scrutinee would) deadlocks the first launch.
-async fn cached_or_load<T: Clone>(
-    cache: &RwLock<Option<T>>,
-    load: impl std::future::Future<Output = T>,
-) -> T {
-    let cached = cache.read().await.clone();
-    if let Some(value) = cached {
-        return value;
-    }
-    let value = load.await;
-    *cache.write().await = Some(value.clone());
-    value
 }
 
 const QUEUE_PAUSED: &str = "queue_paused";
@@ -1159,40 +1148,148 @@ fn validate_settings(settings: &AppSettings) -> AppResult<()> {
     Ok(())
 }
 
-async fn restore_last_download_directory(settings: &mut AppSettings) -> bool {
-    let original = settings.last_download_directory.clone();
-    let had_legacy_directories = !settings.legacy_recent_download_directories.is_empty();
-    let mut candidates = Vec::new();
-    if let Some(directory) = settings.last_download_directory.take() {
-        candidates.push(directory);
-    }
-    candidates.append(&mut settings.legacy_recent_download_directories);
+async fn is_folder(path: PathBuf) -> bool {
+    tokio::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+}
 
-    settings.last_download_directory = None;
-    for directory in candidates {
+/// How long launch waits for the last used folder.
+const FOLDER_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+// The window never receives the legacy list. Keep it through unrelated edits
+// until a folder is confirmed or the user changes the destination.
+fn preserve_pending_folders(edited: &mut AppSettings, current: &AppSettings) {
+    edited.legacy_recent_download_directories = if edited.last_download_directory
+        == current.last_download_directory
+        && edited.download_directory == current.download_directory
+    {
+        current.legacy_recent_download_directories.clone()
+    } else {
+        Vec::new()
+    };
+}
+
+/// Forgets a last used folder that is gone. The window stays blank until this
+/// returns, and a disconnected network drive can take over 20 seconds to answer,
+/// so a folder that doesn't answer in time is kept: it may be back by the next download.
+async fn restore_last_download_directory(
+    settings: &mut AppSettings,
+    is_folder: impl AsyncFn(PathBuf) -> bool,
+) -> bool {
+    let original = settings.last_download_directory.clone();
+    let legacy = std::mem::take(&mut settings.legacy_recent_download_directories);
+    let legacy_count = legacy.len();
+    let mut candidates = settings
+        .last_download_directory
+        .take()
+        .into_iter()
+        .chain(legacy);
+    while let Some(directory) = candidates.next() {
         let path = PathBuf::from(&directory);
-        if path.is_absolute()
-            && tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|metadata| metadata.is_dir())
-        {
-            settings.last_download_directory = Some(directory);
-            break;
+        if !path.is_absolute() {
+            continue;
+        }
+        match tokio::time::timeout(FOLDER_CHECK_TIMEOUT, is_folder(path)).await {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => settings.legacy_recent_download_directories = candidates.collect(),
+        }
+        settings.last_download_directory = Some(directory);
+        break;
+    }
+
+    original != settings.last_download_directory
+        || legacy_count != settings.legacy_recent_download_directories.len()
+}
+
+async fn remove_unstopped(
+    db: &Database,
+    finished: &FinishedStore,
+    ids: &[String],
+) -> AppResult<Vec<RemovalResult>> {
+    let results = db.remove_unstopped(ids).await?;
+    // Use the committed outcomes. A requested job can still be running or
+    // stopped, and scanning all jobs per batch would undo the bulk speedup.
+    if !finished.is_empty() {
+        for result in &results {
+            if matches!(
+                result.outcome,
+                RemovalOutcome::Removed | RemovalOutcome::Missing
+            ) {
+                finished.forget(&result.job_id);
+            }
         }
     }
-
-    original != settings.last_download_directory || had_legacy_directories
+    Ok(results)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, cached_or_load, clean_title,
+        EMIT_INTERVAL, JobPublisher, PERSIST_INTERVAL, clean_title,
         restore_last_download_directory, validate_downloaded_file, validate_settings,
     };
     use crate::domain::{AppSettings, JobStatus};
     use std::{fs, time::Duration};
-    use tokio::{sync::RwLock, time::Instant};
+    use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn bulk_removal_forgets_only_records_of_jobs_that_are_gone() {
+        use super::{Database, DownloadJob, DownloadRequest, FinishedStore, Uuid};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let store = FinishedStore::new(dir.path().into());
+        let ids: Vec<_> = (0..6).map(|_| Uuid::new_v4().to_string()).collect();
+        for id in &ids {
+            fs::write(dir.path().join(format!("{id}.jsonl")), "record").unwrap();
+        }
+        for (id, status) in ids.iter().zip([
+            JobStatus::Queued,
+            JobStatus::Completed,
+            JobStatus::Downloading,
+            JobStatus::Failed,
+            JobStatus::Completed,
+        ]) {
+            db.insert_job(
+                &DownloadJob {
+                    id: id.clone(),
+                    request: DownloadRequest {
+                        url: "https://example.org/list".into(),
+                        destination: dir.path().to_string_lossy().into_owned(),
+                        filename_template: "%(id)s.%(ext)s".into(),
+                        is_playlist: true,
+                        options: Default::default(),
+                        thumbnail: None,
+                    },
+                    title: None,
+                    status,
+                    progress: Default::default(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    started_at: None,
+                    finished_at: None,
+                    output_path: None,
+                    error_category: None,
+                    error_message: None,
+                    diagnostics: vec![],
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let selected = [&ids[..4], &ids[5..]].concat();
+        super::remove_unstopped(&db, &store, &selected)
+            .await
+            .unwrap();
+        let mut actual = store.recorded_jobs();
+        actual.sort();
+        let mut expected = ids[2..5].to_vec();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn settings_accept_only_known_accent_colors() {
@@ -1206,20 +1303,6 @@ mod tests {
         }
         settings.accent = "#ff00ff".into();
         assert!(validate_settings(&settings).is_err());
-    }
-
-    #[tokio::test]
-    async fn an_empty_cache_is_filled_without_deadlocking() {
-        let cache = RwLock::new(None);
-        let first =
-            tokio::time::timeout(Duration::from_secs(5), cached_or_load(&cache, async { 7 }))
-                .await
-                .expect("filling an empty cache must not wait on its own read lock");
-        assert_eq!(first, 7);
-        assert_eq!(*cache.read().await, Some(7));
-
-        let second = cached_or_load(&cache, async { unreachable!("cached value is reused") }).await;
-        assert_eq!(second, 7);
     }
 
     #[test]
@@ -1279,6 +1362,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_folder_on_a_disconnected_drive_is_kept_without_holding_up_launch() {
+        let folder = std::env::temp_dir().to_string_lossy().into_owned();
+        let mut settings = AppSettings {
+            last_download_directory: Some(folder.clone()),
+            ..AppSettings::default()
+        };
+        let restore =
+            restore_last_download_directory(&mut settings, async |_| std::future::pending().await);
+        let changed = tokio::time::timeout(Duration::from_secs(5), restore)
+            .await
+            .expect("launch must not wait for the drive to answer");
+        assert!(!changed, "the saved settings stay as they are");
+        assert_eq!(settings.last_download_directory, Some(folder));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_legacy_folder_keeps_the_next_choice_across_settings_saves() {
+        let root = tempfile::tempdir().unwrap();
+        let db = super::Database::connect(&root.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let missing = root.path().join("missing").to_string_lossy().into_owned();
+        let working = root.path().to_string_lossy().into_owned();
+        let mut settings = AppSettings {
+            legacy_recent_download_directories: vec![missing.clone(), working.clone()],
+            ..AppSettings::default()
+        };
+        assert!(
+            restore_last_download_directory(&mut settings, async |_| {
+                std::future::pending().await
+            })
+            .await
+        );
+        assert_eq!(settings.last_download_directory.as_ref(), Some(&missing));
+        db.save_settings(&settings).await.unwrap();
+
+        let current = db.settings().await.unwrap();
+        let mut edit: AppSettings =
+            serde_json::from_value(serde_json::to_value(&current).unwrap()).unwrap();
+        assert!(edit.legacy_recent_download_directories.is_empty());
+        edit.reduced_motion = !edit.reduced_motion;
+        super::preserve_pending_folders(&mut edit, &current);
+        db.save_settings(&edit).await.unwrap();
+
+        let mut next = db.settings().await.unwrap();
+        assert!(restore_last_download_directory(&mut next, super::is_folder).await);
+        assert_eq!(next.last_download_directory, Some(working));
+        assert!(next.legacy_recent_download_directories.is_empty());
+        db.save_settings(&next).await.unwrap();
+        assert_eq!(db.settings().await.unwrap(), next);
+    }
+
+    #[test]
+    fn choosing_a_new_destination_discards_pending_folders() {
+        let current = AppSettings {
+            last_download_directory: Some("tentative".into()),
+            legacy_recent_download_directories: vec!["fallback".into()],
+            ..AppSettings::default()
+        };
+        let mut edit = current.clone();
+        edit.last_download_directory = None;
+        super::preserve_pending_folders(&mut edit, &current);
+        assert!(edit.legacy_recent_download_directories.is_empty());
+    }
+
+    #[tokio::test]
     async fn last_download_directory_is_restored_or_cleared_when_deleted() {
         let root = tempfile::tempdir().unwrap();
         let saved = root.path().join("saved-videos");
@@ -1288,11 +1437,11 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(!restore_last_download_directory(&mut settings).await);
+        assert!(!restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
 
         fs::remove_dir(&saved).unwrap();
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert!(settings.last_download_directory.is_none());
     }
 
@@ -1306,7 +1455,7 @@ mod tests {
             ..AppSettings::default()
         };
 
-        assert!(restore_last_download_directory(&mut settings).await);
+        assert!(restore_last_download_directory(&mut settings, super::is_folder).await);
         assert_eq!(settings.last_download_directory.as_deref(), saved.to_str());
         assert!(settings.legacy_recent_download_directories.is_empty());
     }
@@ -1320,7 +1469,10 @@ mod tests {
         assert_eq!(clean_title(Some("   ".into())), None);
         assert_eq!(clean_title(None), None);
         assert_eq!(
-            clean_title(Some("é".repeat(400))).unwrap().chars().count(),
+            clean_title(Some("ÃƒÂ©".repeat(400)))
+                .unwrap()
+                .chars()
+                .count(),
             300
         );
     }
