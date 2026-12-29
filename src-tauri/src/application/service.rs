@@ -1469,10 +1469,7 @@ mod tests {
         assert_eq!(clean_title(Some("   ".into())), None);
         assert_eq!(clean_title(None), None);
         assert_eq!(
-            clean_title(Some("ÃƒÂ©".repeat(400)))
-                .unwrap()
-                .chars()
-                .count(),
+            clean_title(Some("é".repeat(400))).unwrap().chars().count(),
             300
         );
     }
