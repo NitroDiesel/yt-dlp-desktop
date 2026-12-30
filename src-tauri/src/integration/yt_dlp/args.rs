@@ -602,12 +602,17 @@ fn combined_audio_args(
     }
     let selector = args.iter().position(|argument| argument == "-f")? + 1;
     let mut args = args.to_vec();
-    args[selector] = match &options.audio_language {
-        Some(language) => format!("b[language^={language}]/b").into(),
-        None => "b".into(),
-    };
     // yt-dlp makes an MP3 of a codec it has no file type for, such as AC-3.
-    // Copying instead makes that fail, so the sound is never converted.
+    // Other files are preferred, and copying makes the rest fail, so the sound
+    // is never converted.
+    let copyable = "[acodec!*=?c-3][acodec!*=?c3]";
+    let spoken = options
+        .audio_language
+        .as_deref()
+        .map(|language| format!("b[language^={language}]"))
+        .map(|spoken| format!("{spoken}{copyable}/{spoken}/"))
+        .unwrap_or_default();
+    args[selector] = format!("{spoken}b{copyable}/b").into();
     let extract = [
         "-x",
         "--audio-format",
@@ -1351,14 +1356,17 @@ mod tests {
         };
 
         let args = fallback(&value).unwrap();
-        assert_eq!(after(&args, "-f"), "b");
+        assert_eq!(after(&args, "-f"), "b[acodec!*=?c-3][acodec!*=?c3]/b");
         assert_eq!(after(&args, "-x"), "--audio-format");
         assert_eq!(
             after(&args, "--postprocessor-args"),
             "ExtractAudio+ffmpeg_o:-c:a copy"
         );
         value.options.audio_language = Some("de".into());
-        assert_eq!(after(&fallback(&value).unwrap(), "-f"), "b[language^=de]/b");
+        assert_eq!(
+            after(&fallback(&value).unwrap(), "-f"),
+            "b[language^=de][acodec!*=?c-3][acodec!*=?c3]/b[language^=de]/b[acodec!*=?c-3][acodec!*=?c3]/b"
+        );
 
         value.is_playlist = true;
         assert!(fallback(&value).is_none());
