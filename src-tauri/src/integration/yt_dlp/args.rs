@@ -637,36 +637,48 @@ pub(super) const SOURCE_EXTENSION: &str = "uncut";
 /// so that no other file matches prevents that. An existing file in the chosen
 /// audio format is still found and skipped.
 fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString> {
-    // What is a source, and what it is turned into.
-    let (source, format) = if options.audio_format != AudioFormat::Best {
-        // A video that is kept needs its real name, and is never deleted.
-        if options.keep_video {
-            return Vec::new();
-        }
-        ("%(ext)s", None)
-    } else if merging {
-        // Only files with video. Audio-only ones are saved as they are.
-        ("%(vcodec)s", Some(format!("{SOURCE_EXTENSION}>best")))
+    let format = options.audio_format.as_str();
+    let original = options.audio_format == AudioFormat::Best;
+    // Which downloads are sources: a field, and its value for those that aren't.
+    let (field, except) = if original {
+        ("vcodec", "none")
     } else {
-        return Vec::new();
+        ("ext", format)
     };
+    // A video that is kept needs its real name, and is never deleted. Without
+    // FFmpeg, original audio is only saved where it is a file of its own.
+    if options.keep_video && !original || original && !merging {
+        return Vec::new();
+    }
     let mut args = vec![
         "--parse-metadata".into(),
-        format!("video:{source} {SOURCE_EXTENSION}:^(?!none ).*(?P<ext>{SOURCE_EXTENSION})$")
-            .into(),
+        format!(
+            "video:%({field})s {SOURCE_EXTENSION}:^(?!{except} ).*(?P<ext>{SOURCE_EXTENSION})$"
+        )
+        .into(),
     ];
     // yt-dlp repairs some downloads first, and FFmpeg can't tell from this
-    // extension which kind of file to write.
-    // Original audio-only files aren't sources and must stay the kind they are,
-    // so there only the repair that is just for videos gets one.
-    let repairs = ["Stretched", "Timestamp", "Duration", "DuplicateMoov"];
-    for repair in &repairs[..if format.is_some() { 1 } else { 4 }] {
+    // extension which kind of file to write. The first repair is just for videos.
+    // The others also run on audio that isn't a source and must stay its own kind:
+    // MP4 suits M4A, but not everything original audio can be.
+    let repairs = [
+        ("Stretched", "matroska"),
+        ("Timestamp", "mp4"),
+        ("Duration", "mp4"),
+        ("DuplicateMoov", "mp4"),
+    ];
+    for (repair, kind) in &repairs[..if original { 1 } else { 4 }] {
         args.push("--postprocessor-args".into());
-        args.push(format!("Fixup{repair}+ffmpeg_o:-f matroska").into());
+        args.push(format!("Fixup{repair}+ffmpeg_o:-f {kind}").into());
     }
-    if let Some(format) = format {
-        args.extend(["-x".into(), "--audio-format".into(), format.into()]);
-        args.extend(["--postprocessor-args".into(), COPY_AUDIO.into()]);
+    if original {
+        args.extend([
+            "-x".into(),
+            "--audio-format".into(),
+            format!("{SOURCE_EXTENSION}>best").into(),
+            "--postprocessor-args".into(),
+            COPY_AUDIO.into(),
+        ]);
     }
     args
 }
@@ -939,7 +951,10 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
 fn output_template(request: &DownloadRequest, playlist_audio: &[OsString]) -> String {
     let template = &request.filename_template;
     // The name of a source is only private with its extension at the end.
-    if !playlist_audio.is_empty() && !template.ends_with(".%(ext)s") {
+    let has_extension = [".%(ext)s", ".%(ext)S"]
+        .iter()
+        .any(|end| template.ends_with(end));
+    if !playlist_audio.is_empty() && !has_extension {
         return format!("{template}.%(ext)s");
     }
     let Some(clip) = request.options.clip.as_ref() else {
@@ -1427,7 +1442,7 @@ mod tests {
         );
         let args = download_args(&value, &settings).unwrap();
         assert!(args.iter().any(|argument| argument == COPY_AUDIO));
-        let repair = "FixupDuplicateMoov+ffmpeg_o:-f matroska";
+        let repair = "FixupDuplicateMoov+ffmpeg_o:-f mp4";
         assert!(!args.iter().any(|argument| argument == repair));
         assert_eq!(
             after(&value, &settings, "-o").unwrap(),
@@ -1440,13 +1455,13 @@ mod tests {
         );
         assert_eq!(after(&value, &without_ffmpeg, "-x"), None);
 
-        // Conversions: every download is a source, whatever its name ends with.
+        // Conversions: everything not yet in the chosen format is a source.
         value.options.audio_language = None;
         value.options.audio_format = AudioFormat::Opus;
         assert_eq!(after(&value, &settings, "-f").unwrap(), "ba/b");
         assert_eq!(
             after(&value, &settings, "--parse-metadata").unwrap(),
-            "video:%(ext)s uncut:^(?!none ).*(?P<ext>uncut)$"
+            "video:%(ext)s uncut:^(?!opus ).*(?P<ext>uncut)$"
         );
         let args = download_args(&value, &settings).unwrap();
         assert!(args.iter().any(|argument| argument == repair));
@@ -1455,6 +1470,9 @@ mod tests {
             after(&value, &settings, "-o").unwrap(),
             "%(title)s.mp4.%(ext)s"
         );
+        value.filename_template = "%(title)s.%(ext)S".into();
+        assert_eq!(after(&value, &settings, "-o").unwrap(), "%(title)s.%(ext)S");
+        value.filename_template = "%(title)s.mp4".into();
         value.options.keep_video = true;
         assert_eq!(after(&value, &settings, "--parse-metadata"), None);
         assert_eq!(after(&value, &settings, "-o").unwrap(), "%(title)s.mp4");
