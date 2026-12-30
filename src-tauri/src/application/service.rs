@@ -31,8 +31,8 @@ use crate::{
         ffmpeg::run_hardware_conversion,
         thumbnails::ThumbnailStore,
         yt_dlp::{
-            FinishedStore, RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg,
-            network_args, probe, run_download,
+            FOLDER_UNAVAILABLE, FinishedStore, RunnerEvent, build_download_args, discard_leftovers,
+            needs_ffmpeg, network_args, probe, run_download,
         },
     },
     persistence::Database,
@@ -679,11 +679,15 @@ impl AppService {
                     job.status = JobStatus::Cancelled;
                 } else if let Some(category) = outcome.error {
                     job.status = JobStatus::Failed;
-                    job.error_category = Some(category);
                     job.error_message = Some(
-                        "yt-dlp could not finish this download. Review the details and retry."
-                            .into(),
+                        if category == FOLDER_UNAVAILABLE {
+                            "The download folder can't be reached. Check that its drive is connected, then retry."
+                        } else {
+                            "yt-dlp could not finish this download. Review the details and retry."
+                        }
+                        .into(),
                     );
+                    job.error_category = Some(category);
                 } else {
                     job.status = JobStatus::Completed;
                     job.progress.percent = Some(100.0);

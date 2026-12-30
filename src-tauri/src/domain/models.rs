@@ -43,8 +43,8 @@ pub struct MediaProbe {
     pub warnings: Vec<String>,
     /// A small https thumbnail, shown beside the title.
     pub thumbnail: Option<String>,
-    /// A direct https stream the clip editor can play, when the site offers one.
-    pub preview: Option<MediaPreview>,
+    /// Direct https streams the clip editor can play, most playable first.
+    pub previews: Vec<MediaPreview>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

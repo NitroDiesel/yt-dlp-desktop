@@ -1,4 +1,4 @@
-use std::{ffi::OsString, path::Path, process::Stdio, sync::LazyLock};
+use std::{cmp::Reverse, ffi::OsString, path::Path, process::Stdio, sync::LazyLock};
 
 use serde_json::Value;
 use tokio::{
@@ -184,7 +184,7 @@ fn from_json(value: Value, input_url: &str, stderr: &str) -> MediaProbe {
                 .and_then(|entries| entries.first())
                 .and_then(thumbnail)
         }),
-        preview: preview(&value),
+        previews: previews(&value),
         formats,
         subtitles,
         warnings,
@@ -210,26 +210,51 @@ fn thumbnail(value: &Value) -> Option<String> {
     sized.or_else(|| https_url(value, "thumbnail"))
 }
 
-/// A single-file https stream up to 720p for the clip preview. Streams with
-/// sound come first; HLS, DASH, and other segmented protocols can't play in
-/// a plain video element.
-fn preview(value: &Value) -> Option<MediaPreview> {
-    let formats = value.get("formats").and_then(Value::as_array)?;
-    formats
-        .iter()
+/// Single-file https streams up to 720p for the clip preview, best first. Which
+/// codecs play depends on the system, so there is one stream per kind and the
+/// window tries the next when one fails. Streams with sound come first, then
+/// H.264, which plays on the most systems. HLS, DASH, and other segmented
+/// protocols can't play in a plain video element.
+fn previews(value: &Value) -> Vec<MediaPreview> {
+    let mut found = value
+        .get("formats")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
         .filter(|format| text(format, "protocol").as_deref() == Some("https"))
         .filter(|format| matches!(text(format, "ext").as_deref(), Some("mp4" | "webm")))
-        .filter(|format| has_codec(format, "vcodec"))
         .filter(|format| number_u32(format, "height").is_some_and(|height| height <= 720))
         .filter_map(|format| {
-            Some(MediaPreview {
+            // Some sites, such as archive.org, don't name the codecs.
+            let video = text(format, "vcodec");
+            if video.as_deref() == Some("none") {
+                return None;
+            }
+            let has_audio = has_codec(format, "acodec")
+                || (video.is_none() && text(format, "acodec").is_none());
+            let preview = MediaPreview {
                 url: https_url(format, "url")?,
                 width: number_u32(format, "width"),
                 height: number_u32(format, "height"),
-                has_audio: has_codec(format, "acodec"),
-            })
+                has_audio,
+            };
+            Some((!has_audio, codec_rank(video.as_deref()), preview))
         })
-        .max_by_key(|preview| (preview.has_audio, preview.height.unwrap_or(0)))
+        .collect::<Vec<_>>();
+    found.sort_by_key(|(silent, codec, preview)| (*silent, *codec, Reverse(preview.height)));
+    found.dedup_by_key(|(silent, codec, _)| (*silent, *codec));
+    found.into_iter().map(|(_, _, preview)| preview).collect()
+}
+
+/// Lower plays on more systems.
+fn codec_rank(codec: Option<&str>) -> u8 {
+    match codec {
+        Some(codec) if codec.starts_with("avc") || codec.starts_with("h264") => 0,
+        None => 1,
+        Some(codec) if codec.starts_with("vp") => 2,
+        Some(codec) if codec.starts_with("av01") || codec.starts_with("av1") => 3,
+        Some(_) => 4,
+    }
 }
 
 fn has_codec(format: &Value, key: &str) -> bool {
@@ -464,8 +489,8 @@ mod tests {
             probe.thumbnail.as_deref(),
             Some("https://i.example/medium.jpg")
         );
-        let preview = probe.preview.expect("progressive preview");
-        assert_eq!(preview.url, "https://v.example/360");
+        assert_eq!(preview_names(&probe), ["360", "360-silent"]);
+        let preview = &probe.previews[0];
         assert!(preview.has_audio);
         assert_eq!((preview.width, preview.height), (Some(640), Some(360)));
     }
@@ -487,6 +512,58 @@ mod tests {
             probe.thumbnail.as_deref(),
             Some("https://i.example/live.jpg")
         );
-        assert!(probe.preview.is_none());
+        assert!(probe.previews.is_empty());
+    }
+
+    fn preview_names(probe: &MediaProbe) -> Vec<&str> {
+        probe
+            .previews
+            .iter()
+            .map(|preview| preview.url.rsplit('/').next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn offers_one_preview_per_codec_with_the_most_playable_first() {
+        // yt-dlp lists the best quality last, which can be AV1.
+        let format = |name: &str, ext: &str, codec: &str, height: u32| {
+            serde_json::json!({
+                "ext": ext, "protocol": "https", "url": format!("https://v.example/{name}"),
+                "vcodec": codec, "acodec": "none", "height": height
+            })
+        };
+        let probe = from_json(
+            serde_json::json!({
+                "title": "Video",
+                "formats": [
+                    format("h264-480", "mp4", "avc1.4d401e", 480),
+                    format("h264-720", "mp4", "avc1.4d401f", 720),
+                    format("vp9-720", "webm", "vp09.00.31.08", 720),
+                    format("av1-720", "mp4", "av01.0.05M.08", 720),
+                    format("av1-1080", "mp4", "av01.0.08M.08", 1080)
+                ]
+            }),
+            "https://example.com/watch?v=abc",
+            "",
+        );
+        assert_eq!(preview_names(&probe), ["h264-720", "vp9-720", "av1-720"]);
+    }
+
+    #[test]
+    fn offers_a_preview_when_the_site_does_not_name_codecs() {
+        let probe = from_json(
+            serde_json::json!({
+                "title": "Film",
+                "formats": [
+                    { "ext": "ogv", "protocol": "https", "url": "https://v.example/ogv", "height": 304 },
+                    { "ext": "mp4", "protocol": "https", "url": "https://v.example/mp4", "height": 480, "vcodec": null, "acodec": null },
+                    { "ext": "mp4", "protocol": "https", "url": "https://v.example/unknown-size" }
+                ]
+            }),
+            "https://example.com/film",
+            "",
+        );
+        assert_eq!(preview_names(&probe), ["mp4"]);
+        assert!(probe.previews[0].has_audio);
     }
 }

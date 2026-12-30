@@ -60,7 +60,19 @@ pub async fn run_download(
     events: tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
 ) -> AppResult<RunnerOutcome> {
     let mut plan = plan.into();
-    let (outcome, trusted) = run_once(executable, plan.clone(), &cancel, &events).await?;
+    let audio_fallback = plan.audio_fallback.take();
+    let (mut outcome, mut trusted) = run_once(executable, plan.clone(), &cancel, &events).await?;
+    if let Some(args) = audio_fallback
+        && !outcome.cancelled
+        && outcome.output_path.is_none()
+        && outcome
+            .diagnostics
+            .iter()
+            .any(|line| line.contains("Requested format is not available"))
+    {
+        plan.args = args;
+        (outcome, trusted) = run_once(executable, plan.clone(), &cancel, &events).await?;
+    }
     if trusted || outcome.cancelled {
         return Ok(outcome);
     }
@@ -93,7 +105,8 @@ async fn run_once(
                     log.diagnostic(&format!(
                         "The download could not start in the destination: {error}"
                     ));
-                    return Ok((log.outcome(false, Some(file_error_category(&error))), true));
+                    let category = file_error_category(&error, destination).await;
+                    return Ok((log.outcome(false, Some(category)), true));
                 }
             }
         }
@@ -165,6 +178,12 @@ async fn run_once(
             && status.code() == Some(MAX_DOWNLOADS_REACHED)
             && !reported.is_empty());
     let mut error = (!complete).then(|| classify_error(&log.lock().diagnostics));
+    if error.as_deref() == Some(DESTINATION_PERMISSION)
+        && let Some(destination) = &plan.destination
+        && is_unreachable(destination).await
+    {
+        error = Some(FOLDER_UNAVAILABLE.into());
+    }
     if let Some(folder) = &staging {
         if complete || !reported.is_empty() {
             match folder.publish(&reported, complete).await {
@@ -174,7 +193,10 @@ async fn run_once(
                     log.diagnostic(&format!(
                         "The finished download could not be moved into the destination: {problem}"
                     ));
-                    error = Some(file_error_category(&problem));
+                    error = Some(match &plan.destination {
+                        Some(destination) => file_error_category(&problem, destination).await,
+                        None => "download_failed".into(),
+                    });
                 }
             }
         } else {
@@ -340,10 +362,25 @@ impl Log {
     }
 }
 
-fn file_error_category(error: &std::io::Error) -> String {
+const DESTINATION_PERMISSION: &str = "destination_permission";
+/// The download folder is gone, usually because its drive is disconnected.
+pub const FOLDER_UNAVAILABLE: &str = "folder_unavailable";
+
+/// True when the folder doesn't answer. One that only refuses access is there.
+async fn is_unreachable(folder: &Path) -> bool {
+    match tokio::fs::metadata(folder).await {
+        Ok(metadata) => !metadata.is_dir(),
+        Err(error) => error.kind() != std::io::ErrorKind::PermissionDenied,
+    }
+}
+
+/// macOS and Linux refuse to create the folder of a disconnected drive, so a
+/// missing folder is checked first and not reported as a permission problem.
+async fn file_error_category(error: &std::io::Error, destination: &Path) -> String {
     match error.kind() {
-        std::io::ErrorKind::PermissionDenied => "destination_permission",
         std::io::ErrorKind::StorageFull => "disk_full",
+        _ if is_unreachable(destination).await => FOLDER_UNAVAILABLE,
+        std::io::ErrorKind::PermissionDenied => DESTINATION_PERMISSION,
         _ => "download_failed",
     }
     .into()
@@ -359,8 +396,8 @@ fn classify_error(lines: &[String]) -> String {
         "rate_limited"
     } else if text.contains("no space left") || text.contains("disk full") {
         "disk_full"
-    } else if text.contains("permission denied") {
-        "destination_permission"
+    } else if text.contains("permission denied") || text.contains("unable to create directory") {
+        DESTINATION_PERMISSION
     } else if text.contains("ffmpeg") || text.contains("ffprobe") {
         "post_processing_failure"
     } else if text.contains("timed out") || text.contains("network") {
@@ -394,5 +431,18 @@ mod tests {
             assert!(line.len() <= MAX_DIAGNOSTIC_CHARS);
         }
         assert_eq!(log.lock().diagnostics.len(), MAX_DIAGNOSTIC_LINES);
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_could_not_be_created_is_checked_for_its_drive() {
+        for line in [
+            "ERROR: unable to create directory [Errno 13] Permission denied: '/Volumes/Gone'",
+            "ERROR: unable to create directory [WinError 3] The system cannot find the path",
+        ] {
+            assert_eq!(classify_error(&[line.into()]), DESTINATION_PERMISSION);
+        }
+        let folder = tempfile::tempdir().unwrap();
+        assert!(!is_unreachable(folder.path()).await);
+        assert!(is_unreachable(&folder.path().join("gone")).await);
     }
 }

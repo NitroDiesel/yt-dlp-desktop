@@ -552,6 +552,8 @@ pub struct DownloadPlan {
     pub max_downloads: bool,
     /// Set for a playlist whose finished items can be tracked and skipped.
     pub finished: Option<Arc<FinishedItems>>,
+    /// Arguments for a second run when the site has no separate audio.
+    pub audio_fallback: Option<Vec<OsString>>,
 }
 
 impl From<Vec<OsString>> for DownloadPlan {
@@ -567,8 +569,10 @@ pub fn build_download_args(
     request: &DownloadRequest,
     settings: &AppSettings,
 ) -> AppResult<DownloadPlan> {
+    let args = download_args(request, settings)?;
     Ok(DownloadPlan {
-        args: download_args(request, settings)?,
+        audio_fallback: combined_audio_args(request, settings, &args),
+        args,
         destination: Some(PathBuf::from(&request.destination)),
         // Playlists download straight into the destination: skipping items that
         // are already there is what lets a retry or a repeat run continue.
@@ -576,6 +580,29 @@ pub fn build_download_args(
         max_downloads: request.options.max_downloads.is_some(),
         finished: None,
     })
+}
+
+/// Audio in its original format first asks for an audio-only file, which is saved
+/// as it is. A site that only has files with video and sound together needs the
+/// sound copied out of one, without converting it.
+fn combined_audio_args(
+    request: &DownloadRequest,
+    settings: &AppSettings,
+    args: &[OsString],
+) -> Option<Vec<OsString>> {
+    let options = &request.options;
+    if options.mode != MediaMode::Audio
+        || options.audio_format != AudioFormat::Best
+        || settings.ffmpeg_path.is_none()
+    {
+        return None;
+    }
+    let selector = args.iter().position(|argument| argument == "-f")? + 1;
+    let mut args = args.to_vec();
+    args[selector].push("/b");
+    let extract = ["-x", "--audio-format", "best"].map(OsString::from);
+    args.splice(selector + 1..selector + 1, extract);
+    Some(args)
 }
 
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {

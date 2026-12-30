@@ -49,8 +49,8 @@ export interface MediaProbe {
   warnings: string[];
   /** A small https thumbnail. */
   thumbnail?: string;
-  /** A single-file stream the clip editor can play. */
-  preview?: MediaPreview;
+  /** Single-file streams for the clip editor, most playable first. */
+  previews: MediaPreview[];
 }
 
 export interface MediaPreview {

@@ -140,6 +140,76 @@ fn files_in(folder: &Path) -> Vec<String> {
     names
 }
 
+/// A folder on a drive that isn't connected.
+fn disconnected_folder() -> PathBuf {
+    if cfg!(windows) {
+        ('D'..='Z')
+            .map(|letter| PathBuf::from(format!(r"{letter}:\")))
+            .find(|drive| !drive.exists())
+            .expect("a free drive letter")
+            .join("Videos")
+    } else if cfg!(target_os = "macos") {
+        "/Volumes/yt-dlp-desktop-disconnected".into()
+    } else {
+        "/proc/yt-dlp-desktop-disconnected".into()
+    }
+}
+
+#[tokio::test]
+async fn a_disconnected_drive_is_not_reported_as_a_permission_problem() {
+    let outcome = run_fake(&request(
+        &disconnected_folder(),
+        "https://example.test/video",
+        false,
+    ))
+    .await;
+    assert_eq!(outcome.error.as_deref(), Some("folder_unavailable"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_refuses_access_is_still_a_permission_problem() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let folder = tempfile::tempdir().unwrap();
+    let locked = folder.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    if std::fs::write(locked.join("probe"), "").is_ok() {
+        return; // Root ignores the permissions.
+    }
+    let outcome = run_fake(&request(&locked, "https://example.test/video", false)).await;
+    assert_eq!(outcome.error.as_deref(), Some("destination_permission"));
+}
+
+#[tokio::test]
+async fn original_audio_is_taken_from_a_combined_file_when_there_is_no_other() {
+    let settings = AppSettings {
+        ffmpeg_path: Some("ffmpeg".into()),
+        ..AppSettings::default()
+    };
+    for is_playlist in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let mut request = request(
+            folder.path(),
+            "https://example.test/combined-only",
+            is_playlist,
+        );
+        request.options.mode = MediaMode::Audio;
+        let plan = build_download_args(&request, &settings).unwrap();
+        let (outcome, _) = run(&fake_engine(), plan).await;
+        assert_eq!(outcome.error, None);
+        assert_eq!(files_in(folder.path()), ["fixture.webm"]);
+
+        // Without FFmpeg the sound can't be taken out, so nothing is saved.
+        let folder = tempfile::tempdir().unwrap();
+        request.destination = folder.path().to_string_lossy().into_owned();
+        let outcome = run_fake(&request).await;
+        assert_eq!(outcome.error.as_deref(), Some("download_failed"));
+        assert!(files_in(folder.path()).is_empty());
+    }
+}
+
 #[tokio::test]
 async fn a_new_job_never_reuses_or_replaces_an_existing_file() {
     let folder = tempfile::tempdir().unwrap();

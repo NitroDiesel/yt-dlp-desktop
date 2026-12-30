@@ -36,6 +36,7 @@ const probe: MediaProbe = {
   formats: [{ formatId: "1", extension: "mp4", height: 1080, hdr: false }],
   subtitles: [],
   warnings: [],
+  previews: [],
 };
 
 describe("NewDownloadDialog", () => {
@@ -623,7 +624,7 @@ describe("NewDownloadDialog", () => {
       probe: {
         ...probe,
         thumbnail: "https://i.example/abc.jpg",
-        preview: { url: "https://v.example/abc.mp4", hasAudio: true },
+        previews: [{ url: "https://v.example/abc.mp4", hasAudio: true }],
       },
     });
     render(<NewDownloadDialog />);
@@ -720,7 +721,7 @@ describe("NewDownloadDialog", () => {
       probe: {
         ...probe,
         thumbnail: "https://i.example/abc.jpg",
-        preview: { url: "https://v.example/abc.mp4", width: 640, height: 360, hasAudio: true },
+        previews: [{ url: "https://v.example/abc.mp4", width: 640, height: 360, hasAudio: true }],
       },
     });
     render(<NewDownloadDialog />);
