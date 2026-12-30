@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::Path, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    str::FromStr,
+};
 
 use chrono::Utc;
 use futures::TryStreamExt;
@@ -148,6 +152,13 @@ impl Database {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn job_ids(&self) -> AppResult<HashSet<String>> {
+        let ids = sqlx::query_scalar("SELECT id FROM jobs")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(ids.into_iter().collect())
     }
 
     /// The next queued downloads in queue order, at most `limit`.

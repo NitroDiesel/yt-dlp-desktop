@@ -1,6 +1,7 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use url::Url;
@@ -13,7 +14,7 @@ use crate::{
     error::{AppError, AppResult},
 };
 
-use super::staging::StagingOptions;
+use super::{finished_items::FinishedItems, staging::StagingOptions};
 
 const MANAGED_FLAGS: &[&str] = &[
     "--ignore-config",
@@ -549,6 +550,8 @@ pub struct DownloadPlan {
     pub staging: Option<StagingOptions>,
     /// `--max-downloads` is set, so stopping at the limit is a success.
     pub max_downloads: bool,
+    /// Set for a playlist whose finished items can be tracked and skipped.
+    pub finished: Option<Arc<FinishedItems>>,
 }
 
 impl From<Vec<OsString>> for DownloadPlan {
@@ -571,6 +574,7 @@ pub fn build_download_args(
         // are already there is what lets a retry or a repeat run continue.
         staging: (!request.is_playlist).then(|| StagingOptions::new(request)),
         max_downloads: request.options.max_downloads.is_some(),
+        finished: None,
     })
 }
 
@@ -589,9 +593,9 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
         // --print implies --quiet, which would also silence the progress records.
         "--progress".into(),
         "--progress-delta".into(), "0.25".into(), overwrite.into(), "--part".into(), "--continue".into(),
-        "--progress-template".into(), format!(r#"download:{event}{{"v":1,"kind":"download","status":%(progress.status|null)j,"downloadedBytes":%(progress.downloaded_bytes|null)j,"totalBytes":%(progress.total_bytes|null)j,"totalBytesEstimate":%(progress.total_bytes_estimate|null)j,"speed":%(progress.speed|null)j,"eta":%(progress.eta|null)j,"filename":%(progress.filename|null)j,"playlistIndex":%(info.playlist_index|null)j,"playlistCount":%(info.playlist_count|null)j}}"#).into(),
+        "--progress-template".into(), format!(r#"download:{event}{{"v":1,"kind":"download","status":%(progress.status|null)j,"downloadedBytes":%(progress.downloaded_bytes|null)j,"totalBytes":%(progress.total_bytes|null)j,"totalBytesEstimate":%(progress.total_bytes_estimate|null)j,"speed":%(progress.speed|null)j,"eta":%(progress.eta|null)j,"filename":%(progress.filename|null)j,"id":%(info.id|null)j,"playlistIndex":%(info.playlist_index|null)j,"playlistCount":%(info.playlist_count|null)j}}"#).into(),
         "--progress-template".into(), format!(r#"postprocess:{event}{{"v":1,"kind":"postprocess","status":%(progress.status|null)j,"postprocessor":%(progress.postprocessor|null)j,"filename":%(info.filepath|null)j}}"#).into(),
-        "--print".into(), format!(r#"after_move:{event}{{"v":1,"kind":"after_move","filepath":%(.filepath|null)j,"title":%(.title|null)j}}"#).into(),
+        "--print".into(), format!(r#"after_move:{event}{{"v":1,"kind":"after_move","filepath":%(.filepath|null)j,"title":%(.title|null)j,"id":%(id|null)j,"extractorKey":%(extractor_key|null)j,"playlistId":%(playlist_id|null)j,"isLive":%(is_live|null)j}}"#).into(),
         "-o".into(), output_template(request).into(),
         "--retries".into(), settings.retries.to_string().into(), "--fragment-retries".into(), settings.fragment_retries.to_string().into(),
     ];

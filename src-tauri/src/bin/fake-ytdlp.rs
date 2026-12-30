@@ -1,6 +1,6 @@
 use std::{
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, exit},
     thread,
     time::{Duration, Instant},
@@ -47,6 +47,9 @@ fn main() {
         .iter()
         .position(|argument| argument == "-P")
         .map(|index| PathBuf::from(&args[index + 1]));
+    if let Some((_, items)) = scenario.split_once("/items/") {
+        return download_items(&args, &folder.unwrap(), items);
+    }
     let output = match &folder {
         Some(folder) => folder.join("fixture.webm"),
         None => PathBuf::from("fixture.webm"),
@@ -85,6 +88,59 @@ fn main() {
     }
     if scenario.contains("limit") {
         exit(101);
+    }
+}
+
+/// A playlist of the comma-separated `items`, treated the way yt-dlp does: it
+/// skips and extends the archive, and accepts a file that is already there. Each
+/// lookup is logged. "bad" items fail, "same" items share one generic ID.
+fn download_items(args: &[String], folder: &Path, items: &str) {
+    let archive = args
+        .iter()
+        .position(|argument| argument == "--download-archive")
+        .map(|index| &args[index + 1]);
+    let mut done = archive
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .unwrap_or_default();
+    let mut failed = false;
+    for item in items.split(',').filter(|item| !item.is_empty()) {
+        let (extractor, id) = if item.starts_with("same") {
+            ("Generic", "video")
+        } else {
+            ("Fake", item)
+        };
+        let key = format!("{} {id}", extractor.to_lowercase());
+        if done.lines().any(|line| line == key) {
+            println!("[download] {id}: has already been recorded in the archive");
+            continue;
+        }
+        eprintln!("looking up {item}");
+        if item.starts_with("bad") {
+            eprintln!("ERROR: {item} is not available");
+            failed = true;
+            continue;
+        }
+        let output = folder.join(format!("{item}.webm"));
+        let bytes = if output.exists() {
+            "null"
+        } else {
+            std::fs::write(&output, item).unwrap();
+            "100"
+        };
+        println!(
+            r#"{PREFIX}{{"v":1,"kind":"download","status":"finished","downloadedBytes":{bytes},"totalBytes":100,"id":"{id}"}}"#
+        );
+        println!(
+            r#"{PREFIX}{{"v":1,"kind":"after_move","filepath":{},"title":"{item}","id":"{id}","extractorKey":"{extractor}","playlistId":"list"}}"#,
+            serde_json::to_string(&output.to_string_lossy()).unwrap()
+        );
+        if let Some(path) = archive {
+            done += &format!("{key}\n");
+            std::fs::write(path, &done).unwrap();
+        }
+    }
+    if failed {
+        exit(1);
     }
 }
 

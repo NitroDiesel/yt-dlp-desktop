@@ -23,7 +23,7 @@ use super::updates::{AppUpdateInfo, AppUpdates};
 use crate::{
     domain::{
         AppSettings, AppSnapshot, DependencyInfo, DownloadJob, DownloadProgress, DownloadRequest,
-        HardwareAccelerationInfo, JobStatus, MediaProbe, RemovalResult,
+        HardwareAccelerationInfo, JobStatus, MediaProbe, RemovalOutcome, RemovalResult,
     },
     error::{AppError, AppResult},
     integration::{
@@ -31,8 +31,8 @@ use crate::{
         ffmpeg::run_hardware_conversion,
         thumbnails::ThumbnailStore,
         yt_dlp::{
-            RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg, network_args, probe,
-            run_download,
+            FinishedStore, RunnerEvent, build_download_args, discard_leftovers, needs_ffmpeg,
+            network_args, probe, run_download,
         },
     },
     persistence::Database,
@@ -62,6 +62,7 @@ pub struct AppService {
     engine_update: Mutex<()>,
     updates: AppUpdates,
     thumbnails: ThumbnailStore,
+    finished_items: FinishedStore,
 }
 
 struct HardwareCache {
@@ -150,6 +151,7 @@ impl AppService {
             engine_update: Mutex::new(()),
             updates: AppUpdates::default(),
             thumbnails: ThumbnailStore::new(data_dir.join("thumbnails")),
+            finished_items: FinishedStore::new(data_dir.join("finished-items")),
         }))
     }
 
@@ -200,7 +202,10 @@ impl AppService {
         let service = self.clone();
         tauri::async_runtime::spawn(async move { service.update_engine_if_due().await });
         let service = self.clone();
-        tauri::async_runtime::spawn(async move { service.sync_thumbnails().await });
+        tauri::async_runtime::spawn(async move {
+            service.prune_finished_items().await;
+            service.sync_thumbnails().await;
+        });
         self.clone().schedule().await
     }
 
@@ -220,6 +225,20 @@ impl AppService {
         for (id, url) in sources {
             if let Some(url) = url {
                 let _ = self.thumbnails.fetch(&id, &url, proxy.as_deref()).await;
+            }
+        }
+    }
+
+    /// Drops the finished-item records of playlists that left every list.
+    async fn prune_finished_items(&self) {
+        let recorded = self.finished_items.recorded_jobs();
+        if !recorded.is_empty()
+            && let Ok(keep) = self.db.job_ids().await
+        {
+            for id in recorded {
+                if !keep.contains(&id) {
+                    self.finished_items.forget(&id);
+                }
             }
         }
     }
@@ -347,9 +366,20 @@ impl AppService {
     /// the file's own.
     pub async fn enqueue(
         self: &Arc<Self>,
+        request: DownloadRequest,
+        start_immediately: bool,
+        title: Option<String>,
+    ) -> AppResult<DownloadJob> {
+        self.enqueue_inner(request, start_immediately, title, None)
+            .await
+    }
+
+    async fn enqueue_inner(
+        self: &Arc<Self>,
         mut request: DownloadRequest,
         start_immediately: bool,
         title: Option<String>,
+        retry_of: Option<&str>,
     ) -> AppResult<DownloadJob> {
         // Only shown as an image; anything but a plain https link is dropped.
         request.thumbnail = request
@@ -417,7 +447,15 @@ impl AppService {
             error_message: None,
             diagnostics: vec![],
         };
-        self.db.insert_job(&job, start_immediately).await?;
+        // A new request always looks up current formats and metadata. Only Retry
+        // reuses work, and only from the exact stopped job the user picked.
+        if let Some(previous) = retry_of.filter(|_| job.request.is_playlist) {
+            let _guard = self.scheduler.lock().await;
+            self.db.insert_job(&job, start_immediately).await?;
+            self.finished_items.carry_over(previous, &job.id);
+        } else {
+            self.db.insert_job(&job, start_immediately).await?;
+        }
         if let Some(url) = job.request.thumbnail.clone() {
             let service = self.clone();
             let job_id = job.id.clone();
@@ -489,11 +527,16 @@ impl AppService {
         let executable = self.dependencies.resolve_yt_dlp(&settings);
         let mut result = match executable {
             Some(executable) => match build_download_args(&job.request, &settings) {
-                Ok(args) => {
+                Ok(mut plan) => {
+                    if job.request.is_playlist {
+                        plan.finished = tokio::task::block_in_place(|| {
+                            self.finished_items.begin(&job.id, &job.request, &settings)
+                        });
+                    }
                     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
                     let runner_cancel = cancel.clone();
                     let runner = tokio::spawn(async move {
-                        run_download(&executable, args, runner_cancel, tx).await
+                        run_download(&executable, plan, runner_cancel, tx).await
                     });
                     self.relay_events(&mut job, &mut rx, |job, event| match event {
                         RunnerEvent::Progress(progress) => {
@@ -716,7 +759,8 @@ impl AppService {
                 "Only stopped or failed jobs can be retried".into(),
             ));
         }
-        self.enqueue(original.request, true, original.title).await
+        self.enqueue_inner(original.request, true, original.title, Some(id))
+            .await
     }
 
     /// Takes a download off the queue list. A running one must be stopped first;
@@ -737,11 +781,18 @@ impl AppService {
         Ok(())
     }
 
+    /// Takes every completed download off the lists.
+    pub async fn clear_completed(&self) -> AppResult<()> {
+        self.db.clear_completed().await?;
+        self.prune_finished_items().await;
+        Ok(())
+    }
+
     /// Takes completed and waiting downloads off every list at once. A waiting one
     /// can't start meanwhile, and no files are touched.
     pub async fn remove_unstopped(&self, ids: &[String]) -> AppResult<Vec<RemovalResult>> {
         let _guard = self.scheduler.lock().await;
-        self.db.remove_unstopped(ids).await
+        remove_unstopped(&self.db, &self.finished_items, ids).await
     }
 
     /// Takes a download off the history list.
@@ -761,10 +812,17 @@ impl AppService {
             job.status,
             JobStatus::Failed | JobStatus::Cancelled | JobStatus::Interrupted
         );
-        if stopped && matches!(self.db.job(&job.id).await, Err(AppError::NotFound)) {
-            tauri::async_runtime::spawn(async move {
-                discard_leftovers(&job.request).await;
-            });
+        if (stopped || job.request.is_playlist)
+            && matches!(self.db.job(&job.id).await, Err(AppError::NotFound))
+        {
+            if job.request.is_playlist {
+                self.finished_items.forget(&job.id);
+            }
+            if stopped {
+                tauri::async_runtime::spawn(async move {
+                    discard_leftovers(&job.request).await;
+                });
+            }
         }
     }
 
@@ -1145,6 +1203,27 @@ async fn restore_last_download_directory(
         || legacy_count != settings.legacy_recent_download_directories.len()
 }
 
+async fn remove_unstopped(
+    db: &Database,
+    finished: &FinishedStore,
+    ids: &[String],
+) -> AppResult<Vec<RemovalResult>> {
+    let results = db.remove_unstopped(ids).await?;
+    // Use the committed outcomes. A requested job can still be running or
+    // stopped, and scanning all jobs per batch would undo the bulk speedup.
+    if !finished.is_empty() {
+        for result in &results {
+            if matches!(
+                result.outcome,
+                RemovalOutcome::Removed | RemovalOutcome::Missing
+            ) {
+                finished.forget(&result.job_id);
+            }
+        }
+    }
+    Ok(results)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1154,6 +1233,63 @@ mod tests {
     use crate::domain::{AppSettings, JobStatus};
     use std::{fs, time::Duration};
     use tokio::time::Instant;
+
+    #[tokio::test]
+    async fn bulk_removal_forgets_only_records_of_jobs_that_are_gone() {
+        use super::{Database, DownloadJob, DownloadRequest, FinishedStore, Uuid};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::connect(&dir.path().join("test.sqlite3"))
+            .await
+            .unwrap();
+        let store = FinishedStore::new(dir.path().into());
+        let ids: Vec<_> = (0..6).map(|_| Uuid::new_v4().to_string()).collect();
+        for id in &ids {
+            fs::write(dir.path().join(format!("{id}.jsonl")), "record").unwrap();
+        }
+        for (id, status) in ids.iter().zip([
+            JobStatus::Queued,
+            JobStatus::Completed,
+            JobStatus::Downloading,
+            JobStatus::Failed,
+            JobStatus::Completed,
+        ]) {
+            db.insert_job(
+                &DownloadJob {
+                    id: id.clone(),
+                    request: DownloadRequest {
+                        url: "https://example.org/list".into(),
+                        destination: dir.path().to_string_lossy().into_owned(),
+                        filename_template: "%(id)s.%(ext)s".into(),
+                        is_playlist: true,
+                        options: Default::default(),
+                        thumbnail: None,
+                    },
+                    title: None,
+                    status,
+                    progress: Default::default(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                    started_at: None,
+                    finished_at: None,
+                    output_path: None,
+                    error_category: None,
+                    error_message: None,
+                    diagnostics: vec![],
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let selected = [&ids[..4], &ids[5..]].concat();
+        super::remove_unstopped(&db, &store, &selected)
+            .await
+            .unwrap();
+        let mut actual = store.recorded_jobs();
+        actual.sort();
+        let mut expected = ids[2..5].to_vec();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn settings_accept_only_known_accent_colors() {

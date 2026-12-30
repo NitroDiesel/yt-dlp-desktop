@@ -4,6 +4,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
+use serde_json::Value;
 use tokio::{
     process::Command,
     time::{Duration, timeout},
@@ -21,6 +22,7 @@ use crate::{
 
 use super::{
     args::DownloadPlan,
+    finished_items::FinishedItems,
     parser::{ProtocolEvent, parse_protocol_line},
     probe::redact,
     staging::StagingFolder,
@@ -57,11 +59,31 @@ pub async fn run_download(
     cancel: CancellationToken,
     events: tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
 ) -> AppResult<RunnerOutcome> {
-    let plan = plan.into();
+    let mut plan = plan.into();
+    let (outcome, trusted) = run_once(executable, plan.clone(), &cancel, &events).await?;
+    if trusted || outcome.cancelled {
+        return Ok(outcome);
+    }
+    plan.finished = plan
+        .finished
+        .map(|finished| Arc::new(finished.without_skipping()));
+    Ok(run_once(executable, plan, &cancel, &events).await?.0)
+}
+
+/// Returns false with the outcome when yt-dlp may have skipped an item that was
+/// never downloaded: given a list, it also adds every item it finishes, and then
+/// skips later ones with the same key. That is only right for unique keys.
+async fn run_once(
+    executable: &Path,
+    plan: DownloadPlan,
+    cancel: &CancellationToken,
+    events: &tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
+) -> AppResult<(RunnerOutcome, bool)> {
     let log = Arc::new(Log {
         state: Mutex::default(),
-        events,
+        events: events.clone(),
         staged: plan.staging.is_some(),
+        finished: plan.finished.clone(),
     });
     let staging = match (&plan.destination, plan.staging) {
         (Some(destination), Some(options)) => {
@@ -71,7 +93,7 @@ pub async fn run_download(
                     log.diagnostic(&format!(
                         "The download could not start in the destination: {error}"
                     ));
-                    return Ok(log.outcome(false, Some(file_error_category(&error))));
+                    return Ok((log.outcome(false, Some(file_error_category(&error))), true));
                 }
             }
         }
@@ -84,6 +106,11 @@ pub async fn run_download(
         .or(plan.destination.as_deref())
     {
         command.arg("-P").arg(folder);
+    }
+    let skip_list = plan.finished.as_deref().and_then(FinishedItems::skip_list);
+    if let Some(list) = skip_list {
+        // Without quiet mode yt-dlp names each item it skips, on stdout.
+        command.args(["--no-quiet", "--download-archive"]).arg(list);
     }
     command
         .args(plan.args)
@@ -108,9 +135,11 @@ pub async fn run_download(
         .take()
         .ok_or_else(|| AppError::Process("yt-dlp stderr is unavailable".into()))?;
     let stdout_log = log.clone();
-    let stdout_task = tokio::spawn(read_lines(stdout, move |line| stdout_log.line(&line)));
+    let stdout_task = tokio::spawn(read_lines(stdout, move |line| stdout_log.line(&line, true)));
     let stderr_log = log.clone();
-    let stderr_task = tokio::spawn(read_lines(stderr, move |line| stderr_log.line(&line)));
+    let stderr_task = tokio::spawn(read_lines(stderr, move |line| {
+        stderr_log.line(&line, false)
+    }));
     let status = tokio::select! {
         status = child.wait() => Some(status?),
         _ = cancel.cancelled() => {
@@ -128,7 +157,7 @@ pub async fn run_download(
         if let Some(folder) = &staging {
             folder.remove_if_empty().await;
         }
-        return Ok(log.outcome(true, None));
+        return Ok((log.outcome(true, None), true));
     };
     let reported = log.lock().outputs.clone();
     let complete = status.success()
@@ -152,7 +181,32 @@ pub async fn run_download(
             folder.remove_if_empty().await;
         }
     }
-    Ok(log.outcome(false, error))
+    let current = if let Some(items) = plan
+        .finished
+        .clone()
+        .filter(|items| items.skip_list().is_some())
+    {
+        tokio::task::spawn_blocking(move || items.still_current())
+            .await
+            .unwrap_or(false)
+    } else {
+        true
+    };
+    let mut outcome = log.outcome(false, error);
+    let state = log.lock();
+    // A run without any result, such as a playlist that is now empty, is judged
+    // without the list as well.
+    let trusted = skip_list.is_none()
+        || current
+            && !state.ambiguous_item
+            && (outcome.error.is_some() || !state.outputs.is_empty() || state.skipped.is_some());
+    if outcome.error.is_none() && outcome.output_path.is_none() {
+        outcome.output_path = state
+            .skipped
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+    }
+    Ok((outcome, trusted))
 }
 
 /// What the child reported so far, shared by the stdout and stderr readers.
@@ -162,6 +216,7 @@ struct Log {
     /// Reported files are still in the staging folder, so they are announced
     /// only once they have been moved.
     staged: bool,
+    finished: Option<Arc<FinishedItems>>,
 }
 
 #[derive(Default)]
@@ -170,8 +225,12 @@ struct LogState {
     outputs: Vec<String>,
     output_path: Option<String>,
     output_created: bool,
-    /// Bytes arrived since the previous reported file.
-    transferred: bool,
+    /// ID of the item whose bytes arrived last, until its file is reported.
+    transferred: Option<Value>,
+    /// A finished item whose key may also belong to another item.
+    ambiguous_item: bool,
+    /// File of the last item yt-dlp reported as skipped.
+    skipped: Option<PathBuf>,
     title: Option<String>,
     diagnostics: Vec<String>,
 }
@@ -181,32 +240,66 @@ impl Log {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    /// Takes the plain messages yt-dlp prints to stdout when it has a skip list.
+    fn skipped(&self, line: &str) -> bool {
+        let Some(finished) = self
+            .finished
+            .as_ref()
+            .filter(|finished| finished.skip_list().is_some())
+        else {
+            return false;
+        };
+        if let Some(file) = finished.skipped_file(line) {
+            self.lock().skipped = Some(file);
+        } else if line.ends_with("has already been recorded in the archive") {
+            self.lock().ambiguous_item = true;
+        }
+        true
+    }
+
     /// Handles a line from either pipe: yt-dlp writes download progress to stdout
     /// but post-processing progress to stderr.
-    fn line(&self, line: &str) {
+    fn line(&self, line: &str, stdout: bool) {
         match parse_protocol_line(line) {
-            Ok(Some(ProtocolEvent::Download(progress))) => {
+            Ok(Some(ProtocolEvent::Download { progress, id })) => {
                 // A file that already exists is reported as finished without a
                 // downloaded size.
-                self.lock().transferred |= progress.downloaded_bytes.is_some();
+                if progress.downloaded_bytes.is_some() {
+                    self.lock().transferred = Some(id);
+                }
                 let _ = self.events.send(RunnerEvent::Progress(progress));
             }
             Ok(Some(ProtocolEvent::PostProcess { stage, .. })) => {
                 let _ = self.events.send(RunnerEvent::PostProcess(stage));
             }
-            Ok(Some(ProtocolEvent::AfterMove { filepath, title })) => {
+            Ok(Some(ProtocolEvent::AfterMove {
+                filepath,
+                title,
+                item,
+            })) => {
                 let mut state = self.lock();
                 state.outputs.push(filepath.clone());
                 state.title = title.clone();
                 if !self.staged {
                     state.output_path = Some(filepath.clone());
-                    state.output_created = std::mem::take(&mut state.transferred);
+                    state.output_created = state.transferred.take().as_ref() == Some(&item.id);
+                    state.ambiguous_item |= !item.is_unique();
+                    let created = state.output_created;
+                    // The destination may be on a slow drive. Keep the other
+                    // pipe and the runner free while checking the file.
+                    drop(state);
+                    if let Some(finished) = &self.finished
+                        && created
+                    {
+                        finished.add(&item, Path::new(&filepath));
+                    }
                     let _ = self.events.send(RunnerEvent::Output {
                         path: filepath,
                         title,
                     });
                 }
             }
+            Ok(None) if stdout && self.skipped(line) => {}
             Ok(None) => self.diagnostic(line),
             Err(error) => self.diagnostic(&format!("Progress record ignored: {error}")),
         }
@@ -289,9 +382,10 @@ mod tests {
             state: Mutex::default(),
             events,
             staged: false,
+            finished: None,
         };
-        log.line("fetching access_token=private-value");
-        log.line(&"x".repeat(100_000));
+        log.line("fetching access_token=private-value", false);
+        log.line(&"x".repeat(100_000), false);
         for index in 0..MAX_DIAGNOSTIC_LINES {
             log.diagnostic(&index.to_string());
         }

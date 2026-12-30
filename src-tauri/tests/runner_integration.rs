@@ -14,7 +14,10 @@ use yt_dlp_desktop_lib::{
     domain::{AppSettings, DownloadOptions, DownloadRequest, MediaMode},
     integration::{
         dependencies::DependencyManager,
-        yt_dlp::{DownloadPlan, RunnerEvent, RunnerOutcome, build_download_args, run_download},
+        yt_dlp::{
+            DownloadPlan, FinishedStore, RunnerEvent, RunnerOutcome, build_download_args,
+            run_download,
+        },
     },
 };
 fn fake_engine() -> PathBuf {
@@ -179,6 +182,103 @@ async fn playlists_skip_existing_items_without_claiming_them() {
     assert!(repeat.error.is_none());
     assert!(!repeat.output_created);
     assert_eq!(files_in(folder.path()), ["fixture.webm"]);
+}
+
+const FIRST_RUN: &str = "11111111-1111-4111-8111-111111111111";
+const RETRY: &str = "22222222-2222-4222-8222-222222222222";
+
+/// Runs a playlist the way the app does. Returns the items yt-dlp looked up.
+async fn run_items(
+    store: &FinishedStore,
+    job_id: &str,
+    folder: &Path,
+    items: &str,
+) -> (RunnerOutcome, Vec<String>) {
+    let request = request(folder, &format!("https://example.test/items/{items}"), true);
+    let settings = AppSettings {
+        ffmpeg_path: Some("ffmpeg".into()),
+        ..AppSettings::default()
+    };
+    let mut plan = build_download_args(&request, &settings).unwrap();
+    plan.finished = store.begin(job_id, &request, &settings);
+    let (outcome, _) = run(&fake_engine(), plan).await;
+    let lookups = outcome
+        .diagnostics
+        .iter()
+        .filter_map(|line| line.strip_prefix("looking up "))
+        .map(str::to_owned)
+        .collect();
+    (outcome, lookups)
+}
+
+#[tokio::test]
+async fn a_retry_looks_up_only_items_without_their_finished_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = FinishedStore::new(data.path().into());
+    std::fs::write(folder.path().join("theirs.webm"), "not from this job").unwrap();
+
+    let (first, lookups) = run_items(&store, FIRST_RUN, folder.path(), "a,b,c,d,bad,theirs").await;
+    assert!(first.error.is_some());
+    assert_eq!(lookups, ["a", "b", "c", "d", "bad", "theirs"]);
+
+    std::fs::remove_file(folder.path().join("b.webm")).unwrap();
+    std::fs::write(folder.path().join("c.webm"), "").unwrap();
+    std::fs::write(folder.path().join("d.webm"), "longer than before").unwrap();
+    store.carry_over(FIRST_RUN, RETRY);
+    let (retry, lookups) = run_items(&store, RETRY, folder.path(), "new,d,c,b,a,bad,theirs").await;
+    assert!(retry.error.is_some());
+    assert_eq!(lookups, ["new", "d", "c", "b", "bad", "theirs"]);
+    assert!(folder.path().join("b.webm").exists());
+    assert!(
+        files_in(data.path())
+            .iter()
+            .all(|name| name.ends_with(".jsonl")),
+        "the temporary list is deleted after a failed run"
+    );
+}
+
+#[tokio::test]
+async fn a_run_that_skips_everything_succeeds_with_the_last_file() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = FinishedStore::new(data.path().into());
+    run_items(&store, FIRST_RUN, folder.path(), "a,b").await;
+    store.carry_over(FIRST_RUN, RETRY);
+    let (outcome, lookups) = run_items(&store, RETRY, folder.path(), "a,b").await;
+    assert!(lookups.is_empty());
+    assert!(outcome.error.is_none());
+    assert!(!outcome.output_created);
+    assert_eq!(
+        outcome.output_path.as_deref(),
+        folder.path().join("b.webm").to_str()
+    );
+}
+
+#[tokio::test]
+async fn an_emptied_playlist_is_not_reported_as_a_skipped_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = FinishedStore::new(data.path().into());
+    run_items(&store, FIRST_RUN, folder.path(), "a").await;
+    store.carry_over(FIRST_RUN, RETRY);
+    let (outcome, _) = run_items(&store, RETRY, folder.path(), "").await;
+    assert_eq!(outcome.output_path, None);
+}
+
+#[tokio::test]
+async fn items_that_share_an_id_are_all_downloaded_on_a_retry() {
+    let folder = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = FinishedStore::new(data.path().into());
+    run_items(&store, FIRST_RUN, folder.path(), "a").await;
+    store.carry_over(FIRST_RUN, RETRY);
+    let (outcome, _) = run_items(&store, RETRY, folder.path(), "a,same1,same2").await;
+    assert!(outcome.error.is_none());
+    assert_eq!(
+        files_in(folder.path()),
+        ["a.webm", "same1.webm", "same2.webm"]
+    );
 }
 
 #[tokio::test]
