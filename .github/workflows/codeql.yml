@@ -16,12 +16,37 @@ permissions:
   security-events: write
 
 jobs:
+  # Rust analysis takes about six minutes. A pull request that changes no Rust
+  # skips it. Main and the weekly scan always analyze both languages, and so
+  # does a pull request whose file list can't be read.
+  languages:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+      - id: pick
+        if: github.event_name == 'pull_request'
+        run: |
+          # The tested merge commit against main, so a re-run sees the same files.
+          files="$(git -c core.quotePath=false diff --name-only --no-renames HEAD^1 HEAD)"
+          if ! grep -Eq '^(src-tauri/|\.github/workflows/codeql\.yml$)|\.rs$|(^|/)Cargo\.(toml|lock)$' <<<"$files"; then
+            echo 'list=["javascript-typescript"]' >> "$GITHUB_OUTPUT"
+          fi
+
   analyze:
+    needs: languages
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        language: [javascript-typescript, rust]
+        language: ${{ fromJSON(needs.languages.outputs.list || '["javascript-typescript","rust"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: github/codeql-action/init@c3400c2f38909e0dcf3c3a41f2030a8217be5d3e # v3

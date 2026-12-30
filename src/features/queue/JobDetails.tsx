@@ -232,7 +232,7 @@ export function JobDetails({ jobId }: { jobId: string }) {
         )}
       </dl>
 
-      <Diagnostics lines={job.diagnostics} />
+      <Diagnostics key={job.id} jobId={job.id} lines={job.diagnostics} />
 
       <div className="detail-secondary">
         {job.status === "queued" && (

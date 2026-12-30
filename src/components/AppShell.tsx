@@ -15,7 +15,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useAppStore } from "../app/store";
+import { engineReady, useAppStore } from "../app/store";
 import appIcon from "../assets/app-icon.svg";
 import {
   countDownloads,
@@ -99,7 +99,13 @@ function useGlobalShortcuts() {
  * Full width with labels, or a compact icon rail when collapsed. The rail keeps
  * every action and the download counts; names show as tooltips.
  */
-function Sidebar({ collapsed }: { collapsed: boolean }) {
+function Sidebar({
+  collapsed,
+  counts,
+}: {
+  collapsed: boolean;
+  counts: ReturnType<typeof countDownloads>;
+}) {
   const {
     settingsOpen,
     filter,
@@ -118,9 +124,6 @@ function Sidebar({ collapsed }: { collapsed: boolean }) {
       openNewDownload: state.openNewDownload,
       toggleSidebar: state.toggleSidebar,
     })),
-  );
-  const counts = useAppStore(
-    useShallow((state) => countDownloads(state.queue, state.history)),
   );
   return (
     <aside className="sidebar">
@@ -235,7 +238,7 @@ function UpdatePill({ running }: { running: number }) {
 }
 
 /** Aggregate transfer state and engine health, the way download managers report it. */
-function StatusBar() {
+function StatusBar({ completed, failed }: { completed: number; failed: number }) {
   const { speed, running, waiting } = useAppStore(
     useShallow((state) => {
       let speed = 0;
@@ -252,15 +255,8 @@ function StatusBar() {
       return { speed: Math.round(speed / 10_000) * 10_000, running, waiting };
     }),
   );
-  const { completed, failed } = useAppStore(
-    useShallow((state) => countDownloads(state.queue, state.history)),
-  );
   const queuePaused = useAppStore((state) => state.queuePaused);
-  const engineReady = useAppStore((state) =>
-    state.dependencies.some(
-      (dependency) => dependency.kind === "yt_dlp" && dependency.status === "available",
-    ),
-  );
+  const ready = useAppStore((state) => engineReady(state.dependencies));
   const showSettings = useAppStore((state) => state.showSettings);
 
   return (
@@ -279,12 +275,14 @@ function StatusBar() {
       <UpdatePill running={running} />
       <button
         type="button"
-        className={`engine-pill ${engineReady ? "" : "engine-pill--warning"}`}
+        className={`engine-pill ${ready === false ? "engine-pill--warning" : ""}`}
         onClick={() => showSettings("engine")}
         title="Download engine status. Opens Settings."
       >
-        <span className="engine-pill__dot" aria-hidden="true" />
-        {engineReady ? "Engine ready" : "Engine needs attention"}
+        {ready === undefined ? <RefreshCw aria-hidden="true" size={12} /> : (
+          <span className="engine-pill__dot" aria-hidden="true" />
+        )}
+        {ready === undefined ? "Checking engine…" : ready ? "Engine ready" : "Engine needs attention"}
       </button>
     </footer>
   );
@@ -320,12 +318,15 @@ export function AppShell({
 }) {
   useGlobalShortcuts();
   const collapsed = useAppStore((state) => state.sidebarCollapsed);
+  const counts = useAppStore(
+    useShallow((state) => countDownloads(state.queue, state.history)),
+  );
   return (
     <div className={`app${collapsed ? " app--sidebar-collapsed" : ""}`}>
       <a className="skip-link" href="#main-content">
         Skip to content
       </a>
-      <Sidebar collapsed={collapsed} />
+      <Sidebar collapsed={collapsed} counts={counts} />
       <div className={`stage ${inspector ? "stage--inspecting" : ""}`}>
         <main className="workspace" id="main-content" tabIndex={-1}>
           {children}
@@ -333,7 +334,7 @@ export function AppShell({
         {inspector}
       </div>
       <ActionError />
-      <StatusBar />
+      <StatusBar completed={counts.completed} failed={counts.failed} />
     </div>
   );
 }
