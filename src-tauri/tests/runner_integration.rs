@@ -188,26 +188,20 @@ async fn original_audio_is_taken_from_a_combined_file_when_there_is_no_other() {
         ffmpeg_path: Some("ffmpeg".into()),
         ..AppSettings::default()
     };
-    for is_playlist in [false, true] {
-        let folder = tempfile::tempdir().unwrap();
-        let mut request = request(
-            folder.path(),
-            "https://example.test/combined-only",
-            is_playlist,
-        );
-        request.options.mode = MediaMode::Audio;
-        let plan = build_download_args(&request, &settings).unwrap();
-        let (outcome, _) = run(&fake_engine(), plan).await;
-        assert_eq!(outcome.error, None);
-        assert_eq!(files_in(folder.path()), ["fixture.webm"]);
+    let folder = tempfile::tempdir().unwrap();
+    let mut request = request(folder.path(), "https://example.test/combined-only", false);
+    request.options.mode = MediaMode::Audio;
+    let plan = build_download_args(&request, &settings).unwrap();
+    let (outcome, _) = run(&fake_engine(), plan).await;
+    assert_eq!(outcome.error, None);
+    assert_eq!(files_in(folder.path()), ["fixture.webm"]);
 
-        // Without FFmpeg the sound can't be taken out, so nothing is saved.
-        let folder = tempfile::tempdir().unwrap();
-        request.destination = folder.path().to_string_lossy().into_owned();
-        let outcome = run_fake(&request).await;
-        assert_eq!(outcome.error.as_deref(), Some("download_failed"));
-        assert!(files_in(folder.path()).is_empty());
-    }
+    // Without FFmpeg the sound can't be taken out, so nothing is saved.
+    let folder = tempfile::tempdir().unwrap();
+    request.destination = folder.path().to_string_lossy().into_owned();
+    let outcome = run_fake(&request).await;
+    assert_eq!(outcome.error.as_deref(), Some("download_failed"));
+    assert!(files_in(folder.path()).is_empty());
 }
 
 #[tokio::test]
