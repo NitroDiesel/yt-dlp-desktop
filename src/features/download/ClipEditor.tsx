@@ -28,16 +28,17 @@ function trackPosition(fraction: number): string {
 /**
  * Plays only the selected part of the video, looping from start to end, with a
  * playhead on the trim track. Dragging a handle shows the frame at that edge.
+ * When a stream can't play on this system, the next one is tried.
  */
 function ClipPreview({
-  preview,
+  previews,
   poster,
   start,
   end,
   duration,
   playheadRef,
 }: {
-  preview: MediaPreview;
+  previews: MediaPreview[];
   poster?: string;
   start: number;
   end: number;
@@ -47,10 +48,18 @@ function ClipPreview({
   const videoRef = useRef<HTMLVideoElement>(null);
   const bounds = useRef({ start, end });
   const [playing, setPlaying] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [stream, setStream] = useState(0);
   // The stream can't reach the chosen start. Another start may still work.
   const [unreachable, setUnreachable] = useState(false);
-  const portrait = (preview.height ?? 0) > (preview.width ?? 0);
+  const preview: MediaPreview | undefined = previews[stream];
+  const portrait = (preview?.height ?? 0) > (preview?.width ?? 0);
+
+  /** An error and a rejected play() can report the same failure, which counts once. */
+  function tryNextStream() {
+    setPlaying(false);
+    setUnreachable(false);
+    setStream((current) => (current === stream ? stream + 1 : current));
+  }
 
   function showTime(seconds: number) {
     const playhead = playheadRef.current;
@@ -105,16 +114,17 @@ function ClipPreview({
 
   // Attaches the stream here, not in JSX, so closing the clip editor can release
   // its buffers.
+  const url = preview?.url;
   useEffect(() => {
     const video = videoRef.current;
-    if (!video) return;
-    video.src = preview.url;
+    if (!video || !url) return;
+    video.src = url;
     return () => {
       video.pause();
       video.removeAttribute("src");
       video.load();
     };
-  }, [preview.url]);
+  }, [url]);
 
   function toggle() {
     const video = videoRef.current;
@@ -128,14 +138,14 @@ function ClipPreview({
   function play(video: HTMLVideoElement) {
     void video.play().catch((error: unknown) => {
       // Pausing before enough has loaded rejects play(); the site is not at fault.
-      if (!(error instanceof DOMException && error.name === "AbortError")) setFailed(true);
+      if (!(error instanceof DOMException && error.name === "AbortError")) tryNextStream();
     });
   }
 
   const note = (
-    <p className="clip__preview-note">This site doesn't allow a preview here. The clip still downloads.</p>
+    <p className="clip__preview-note">The preview can't play here. The clip still downloads.</p>
   );
-  if (failed) return note;
+  if (!preview) return note;
 
   return (
     <>
@@ -148,7 +158,11 @@ function ClipPreview({
           playsInline
           aria-label="Clip preview"
           onClick={toggle}
-          onLoadedMetadata={() => seek(bounds.current.start)}
+          onLoadedMetadata={({ currentTarget }) => {
+            const { start: from } = bounds.current;
+            seek(from);
+            setUnreachable(currentTarget.duration <= from);
+          }}
           // A minimized window can play on without animation frames.
           onTimeUpdate={({ currentTarget }) => loop(currentTarget)}
           onPlay={() => setPlaying(true)}
@@ -174,7 +188,7 @@ function ClipPreview({
             }
             setUnreachable(missed);
           }}
-          onError={() => setFailed(true)}
+          onError={tryNextStream}
         />
         <button
           type="button"
@@ -194,7 +208,7 @@ export function ClipEditor({
   value,
   durationSeconds,
   disabledReason,
-  preview,
+  previews = [],
   previewNote,
   poster,
   onChange,
@@ -202,7 +216,7 @@ export function ClipEditor({
   value?: ClipDraft;
   durationSeconds?: number;
   disabledReason?: string;
-  preview?: MediaPreview;
+  previews?: MediaPreview[];
   /** Why the preview of a video that has one is left out. */
   previewNote?: string;
   poster?: string;
@@ -265,10 +279,10 @@ export function ClipEditor({
 
       {value && (
         <div className="option-block__body clip">
-          {!preview && previewNote && <p className="clip__preview-note">{previewNote}</p>}
-          {timeline && selection && preview && (
+          {previews.length === 0 && previewNote && <p className="clip__preview-note">{previewNote}</p>}
+          {timeline && selection && previews.length > 0 && (
             <ClipPreview
-              preview={preview}
+              previews={previews}
               poster={poster}
               start={selection.startSeconds}
               end={selection.endSeconds}
@@ -287,7 +301,7 @@ export function ClipEditor({
                     width: `calc((100% - var(--clip-handle)) * ${timeline.end - timeline.start} + var(--clip-handle))`,
                   }}
                 />
-                {preview && (
+                {previews.length > 0 && (
                   <span
                     ref={playheadRef}
                     className="clip__playhead"

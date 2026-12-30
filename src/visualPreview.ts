@@ -162,6 +162,7 @@ const probe: MediaProbe = {
   ],
   subtitles: [],
   warnings: [],
+  previews: [],
   thumbnail: "data:image/svg+xml,<svg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 9%27><rect width=%2716%27 height=%279%27 fill=%27%23345%27/></svg>",
 };
 

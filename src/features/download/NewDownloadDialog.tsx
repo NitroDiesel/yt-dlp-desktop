@@ -1383,9 +1383,9 @@ export function NewDownloadDialog() {
                 value={clipDraft}
                 durationSeconds={probe.durationSeconds}
                 disabledReason={clipDisabledReason}
-                preview={proxied ? undefined : probe.preview}
+                previews={proxied ? undefined : probe.previews}
                 previewNote={
-                  proxied && probe.preview
+                  proxied && probe.previews.length > 0
                     ? "No preview while a proxy is set, because the preview would bypass it. The clip still downloads."
                     : undefined
                 }

@@ -42,6 +42,15 @@ fn main() {
             std::io::stderr().write_all(bytes).unwrap();
         }
     }
+    if scenario.contains("combined-only") {
+        // The site has one file with video and sound together, and no audio alone.
+        let selector = args.iter().position(|argument| argument == "-f").unwrap() + 1;
+        if !args[selector].split('/').any(|choice| choice == "b") {
+            eprintln!("ERROR: [generic] fixture: Requested format is not available");
+            exit(1);
+        }
+        assert!(args.contains(&"-x".to_owned()), "a video would be saved");
+    }
     // A file is written only when the caller chose an output folder.
     let folder = args
         .iter()

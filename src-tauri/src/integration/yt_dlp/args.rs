@@ -552,6 +552,8 @@ pub struct DownloadPlan {
     pub max_downloads: bool,
     /// Set for a playlist whose finished items can be tracked and skipped.
     pub finished: Option<Arc<FinishedItems>>,
+    /// Arguments for a second run when the site has no separate audio.
+    pub audio_fallback: Option<Vec<OsString>>,
 }
 
 impl From<Vec<OsString>> for DownloadPlan {
@@ -567,8 +569,10 @@ pub fn build_download_args(
     request: &DownloadRequest,
     settings: &AppSettings,
 ) -> AppResult<DownloadPlan> {
+    let args = download_args(request, settings)?;
     Ok(DownloadPlan {
-        args: download_args(request, settings)?,
+        audio_fallback: combined_audio_args(request, settings, &args),
+        args,
         destination: Some(PathBuf::from(&request.destination)),
         // Playlists download straight into the destination: skipping items that
         // are already there is what lets a retry or a repeat run continue.
@@ -576,6 +580,47 @@ pub fn build_download_args(
         max_downloads: request.options.max_downloads.is_some(),
         finished: None,
     })
+}
+
+/// Audio in its original format first asks for an audio-only file, which is saved
+/// as it is. A site that only has files with video and sound together needs the
+/// sound copied out of one, without converting it. Playlists download straight
+/// into the destination, where yt-dlp would take the sound out of a video that is
+/// already there and then delete it, so they never do this.
+fn combined_audio_args(
+    request: &DownloadRequest,
+    settings: &AppSettings,
+    args: &[OsString],
+) -> Option<Vec<OsString>> {
+    let options = &request.options;
+    if options.mode != MediaMode::Audio
+        || options.audio_format != AudioFormat::Best
+        || settings.ffmpeg_path.is_none()
+        || request.is_playlist
+    {
+        return None;
+    }
+    let selector = args.iter().position(|argument| argument == "-f")? + 1;
+    let mut args = args.to_vec();
+    args[selector] = match &options.audio_language {
+        Some(language) => format!("b[language^={language}]/b").into(),
+        None => "b".into(),
+    };
+    // yt-dlp makes an MP3 of a codec it has no file type for, such as AC-3.
+    // Sorting picks those last within a language, and copying makes them fail,
+    // so the sound is never converted.
+    let extract = [
+        "-S",
+        "lang,acodec",
+        "-x",
+        "--audio-format",
+        "best",
+        "--postprocessor-args",
+        "ExtractAudio+ffmpeg_o:-c:a copy",
+    ]
+    .map(OsString::from);
+    args.splice(selector + 1..selector + 1, extract);
+    Some(args)
 }
 
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
@@ -1287,6 +1332,45 @@ mod tests {
         }
         assert!(args.iter().any(|argument| argument == "--embed-chapters"));
         assert!(needs_ffmpeg(&value.options));
+    }
+
+    #[test]
+    fn combined_audio_is_copied_in_the_chosen_language_and_only_for_single_videos() {
+        let settings = AppSettings {
+            ffmpeg_path: Some("ffmpeg".into()),
+            ..AppSettings::default()
+        };
+        let mut value = request();
+        value.is_playlist = false;
+        value.options.mode = MediaMode::Audio;
+        let fallback = |value: &DownloadRequest| {
+            build_download_args(value, &settings)
+                .unwrap()
+                .audio_fallback
+        };
+        let after = |args: &[OsString], flag: &str| {
+            let index = args.iter().position(|argument| argument == flag).unwrap();
+            args[index + 1].to_string_lossy().into_owned()
+        };
+
+        let args = fallback(&value).unwrap();
+        assert_eq!(after(&args, "-f"), "b");
+        assert_eq!(after(&args, "-S"), "lang,acodec");
+        assert_eq!(after(&args, "-x"), "--audio-format");
+        assert_eq!(
+            after(&args, "--postprocessor-args"),
+            "ExtractAudio+ffmpeg_o:-c:a copy"
+        );
+        value.options.audio_language = Some("de".into());
+        assert_eq!(after(&fallback(&value).unwrap(), "-f"), "b[language^=de]/b");
+
+        value.is_playlist = true;
+        assert!(fallback(&value).is_none());
+        value.is_playlist = false;
+        value.options.audio_format = AudioFormat::Mp3;
+        assert!(fallback(&value).is_none());
+        value.options.mode = MediaMode::Video;
+        assert!(fallback(&value).is_none());
     }
 
     #[test]
