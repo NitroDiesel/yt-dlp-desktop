@@ -253,7 +253,7 @@ struct Log {
     /// Reported files are still in the staging folder, so they are announced
     /// only once they have been moved.
     staged: bool,
-    /// Where an audio playlist's downloads are kept until yt-dlp moves them out.
+    /// Where a converting playlist's files are kept until yt-dlp moves them out.
     work_folder: OnceLock<PathBuf>,
     finished: Option<Arc<FinishedItems>>,
 }

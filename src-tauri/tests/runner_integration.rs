@@ -13,7 +13,9 @@ use std::{
 
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
-    domain::{AppSettings, AudioFormat, DownloadOptions, DownloadRequest, MediaMode},
+    domain::{
+        AppSettings, AudioFormat, DownloadOptions, DownloadRequest, MediaMode, VideoContainer,
+    },
     integration::{
         dependencies::DependencyManager,
         yt_dlp::{
@@ -595,9 +597,9 @@ fn serve_playlist(ffmpeg: &Path, media: &Path) -> (String, Arc<Mutex<Vec<String>
 }
 
 /// yt-dlp takes a video with the right name for its download and deletes it after
-/// extracting the sound. Only the real engine can show that ours survive.
+/// converting it. Only the real engine can show that ours survive.
 #[tokio::test]
-async fn audio_playlists_leave_existing_videos_alone() {
+async fn converting_playlists_leave_existing_videos_alone() {
     let Some(engine) = bundled_engine() else {
         return;
     };
@@ -610,7 +612,22 @@ async fn audio_playlists_leave_existing_videos_alone() {
         ..AppSettings::default()
     };
 
-    for (format, extension) in [(AudioFormat::Mp3, "mp3"), (AudioFormat::Best, "m4a")] {
+    let audio = |audio_format| DownloadOptions {
+        mode: MediaMode::Audio,
+        audio_format,
+        ..DownloadOptions::default()
+    };
+    let video = |container| DownloadOptions {
+        mode: MediaMode::Custom,
+        custom_format: Some("b/ba".into()),
+        container: Some(container),
+        ..DownloadOptions::default()
+    };
+    for (options, extension, start) in [
+        (audio(AudioFormat::Mp3), "mp3", None),
+        (audio(AudioFormat::Best), "m4a", Some((4, "ftyp"))),
+        (video(VideoContainer::Mkv), "mkv", Some((0, "\x1aE"))),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let videos = ["list-1.mp4", "list-2.mp4"].map(|name| folder.path().join(name));
         for video in &videos {
@@ -624,8 +641,7 @@ async fn audio_playlists_leave_existing_videos_alone() {
         };
         let mut value = request(folder.path(), &slow_link, true);
         value.filename_template = "%(id)s.%(ext)s".into();
-        value.options.mode = MediaMode::Audio;
-        value.options.audio_format = format;
+        value.options = options;
         // Adding tags would write the files again and hide a wrong type.
         value.options.embed_metadata = false;
 
@@ -660,21 +676,22 @@ async fn audio_playlists_leave_existing_videos_alone() {
         assert!(outcome.error.is_some());
         assert!(outcome.output_created);
         assert!(unchanged(), "after a failure as {extension}");
-        let audio = [1, 2, 3, 4].map(|item| format!("list-{item}.{extension}"));
-        let mut expected = Vec::from(audio.clone());
+        let saved = [1, 2, 3, 4].map(|item| format!("list-{item}.{extension}"));
+        let mut expected = Vec::from(saved.clone());
         expected.extend(["list-1.mp4".into(), "list-2.mp4".into()]);
         expected.sort();
         assert_eq!(files_in(folder.path()), expected);
 
-        if format == AudioFormat::Best {
-            for name in &audio {
+        if let Some((offset, start)) = start {
+            for name in &saved {
                 let bytes = std::fs::read(folder.path().join(name)).unwrap();
-                assert_eq!(&bytes[4..8], b"ftyp", "{name} is not an M4A file");
+                let found = &bytes[offset..offset + start.len()];
+                assert_eq!(found, start.as_bytes(), "{name} has another type");
             }
         }
 
         // A retry requests only what is not there yet.
-        std::fs::remove_file(folder.path().join(&audio[1])).unwrap();
+        std::fs::remove_file(folder.path().join(&saved[1])).unwrap();
         requests.lock().unwrap().clear();
         store.carry_over(FIRST_RUN, RETRY);
         let mut plan = build_download_args(&value, &settings).unwrap();
@@ -686,8 +703,8 @@ async fn audio_playlists_leave_existing_videos_alone() {
         assert!(requested.contains(&"two.mp4".into()), "{requested:?}");
         assert!(!requested.contains(&"one.mp4".into()), "{requested:?}");
 
-        // Adding the playlist again keeps the audio that is there.
-        let kept = folder.path().join(&audio[0]);
+        // Adding the playlist again keeps the files that are there.
+        let kept = folder.path().join(&saved[0]);
         let mut mine = std::fs::read(&kept).unwrap();
         mine.extend(b"mine");
         std::fs::write(&kept, &mine).unwrap();
@@ -700,4 +717,20 @@ async fn audio_playlists_leave_existing_videos_alone() {
         );
         assert_eq!(files_in(folder.path()), expected);
     }
+
+    // WebM can't hold these videos. The broken result stays out of the folder,
+    // where a retry would take it for a finished file.
+    let folder = tempfile::tempdir().unwrap();
+    let mine = folder.path().join("list-1.mp4");
+    std::fs::copy(media.path().join("two.mp4"), &mine).unwrap();
+    let mut value = request(folder.path(), &link, true);
+    value.filename_template = "%(id)s.%(ext)s".into();
+    value.options = video(VideoContainer::Webm);
+    let plan = build_download_args(&value, &settings).unwrap();
+    let (outcome, _) = run(&engine, plan).await;
+    assert!(outcome.error.is_some());
+    discard_leftovers(&value).await;
+    assert_eq!(files_in(folder.path()), ["list-1.mp4"]);
+    let original = std::fs::read(media.path().join("two.mp4")).unwrap();
+    assert!(std::fs::read(&mine).unwrap() == original);
 }
