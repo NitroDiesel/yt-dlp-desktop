@@ -1,7 +1,8 @@
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
 };
 
 use serde_json::Value;
@@ -91,10 +92,15 @@ async fn run_once(
     cancel: &CancellationToken,
     events: &tokio::sync::mpsc::UnboundedSender<RunnerEvent>,
 ) -> AppResult<(RunnerOutcome, bool)> {
+    let playlist = plan
+        .staging
+        .as_ref()
+        .is_some_and(|options| options.playlist);
     let log = Arc::new(Log {
         state: Mutex::default(),
         events: events.clone(),
-        staged: plan.staging.is_some(),
+        staged: plan.staging.is_some() && !playlist,
+        work_folder: OnceLock::new(),
         finished: plan.finished.clone(),
     });
     let staging = match (&plan.destination, plan.staging) {
@@ -115,10 +121,17 @@ async fn run_once(
     let mut command = Command::new(executable);
     if let Some(folder) = staging
         .as_ref()
+        .filter(|_| !playlist)
         .map(StagingFolder::path)
         .or(plan.destination.as_deref())
     {
         command.arg("-P").arg(folder);
+    }
+    if let Some(folder) = staging.as_ref().filter(|_| playlist) {
+        let mut temporary = OsString::from("temp:");
+        temporary.push(folder.path());
+        command.arg("-P").arg(temporary);
+        let _ = log.work_folder.set(folder.path().to_path_buf());
     }
     let skip_list = plan.finished.as_deref().and_then(FinishedItems::skip_list);
     if let Some(list) = skip_list {
@@ -185,7 +198,9 @@ async fn run_once(
         error = Some(FOLDER_UNAVAILABLE.into());
     }
     if let Some(folder) = &staging {
-        if complete || !reported.is_empty() {
+        if playlist && complete {
+            folder.remove().await;
+        } else if !playlist && (complete || !reported.is_empty()) {
             match folder.publish(&reported, complete).await {
                 Ok(Some(path)) => log.published(path),
                 Ok(None) => {}
@@ -238,6 +253,8 @@ struct Log {
     /// Reported files are still in the staging folder, so they are announced
     /// only once they have been moved.
     staged: bool,
+    /// Where an audio playlist's downloads are kept until yt-dlp moves them out.
+    work_folder: OnceLock<PathBuf>,
     finished: Option<Arc<FinishedItems>>,
 }
 
@@ -299,12 +316,20 @@ impl Log {
                 title,
                 item,
             })) => {
+                // When the destination already has a file with this name, yt-dlp
+                // reports that one and leaves its own behind.
+                let existed = self
+                    .work_folder
+                    .get()
+                    .zip(Path::new(&filepath).file_name())
+                    .is_some_and(|(folder, name)| std::fs::remove_file(folder.join(name)).is_ok());
                 let mut state = self.lock();
                 state.outputs.push(filepath.clone());
                 state.title = title.clone();
                 if !self.staged {
                     state.output_path = Some(filepath.clone());
-                    state.output_created = state.transferred.take().as_ref() == Some(&item.id);
+                    state.output_created =
+                        state.transferred.take().as_ref() == Some(&item.id) && !existed;
                     state.ambiguous_item |= !item.is_unique();
                     let created = state.output_created;
                     // The destination may be on a slow drive. Keep the other
@@ -419,6 +444,7 @@ mod tests {
             state: Mutex::default(),
             events,
             staged: false,
+            work_folder: OnceLock::new(),
             finished: None,
         };
         log.line("fetching access_token=private-value", false);

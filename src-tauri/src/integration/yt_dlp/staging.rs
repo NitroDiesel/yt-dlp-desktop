@@ -1,4 +1,4 @@
-//! A private folder per single-media job, inside the chosen destination.
+//! A private folder per single-media or audio job, inside the chosen destination.
 //!
 //! yt-dlp treats a file that already has the right name as its own: it skips
 //! the download, post-processes the file in place, and deletes it as the
@@ -6,6 +6,9 @@
 //! keeps every other file out of reach; finished files are moved out afterwards
 //! under names that are free. The folder name depends only on the request, so a
 //! retry continues the partial download.
+//!
+//! An audio playlist only downloads and converts here. yt-dlp moves each finished
+//! file to the destination itself, so the items already there can be skipped.
 
 use std::{
     collections::HashSet,
@@ -16,6 +19,7 @@ use std::{
 
 use tokio::fs;
 
+use super::args::SOURCE_EXTENSION;
 use crate::{
     domain::DownloadRequest,
     integration::output_files::{move_without_replacing, rename},
@@ -31,6 +35,8 @@ pub struct StagingOptions {
     pub replace: bool,
     /// Number file names without spaces or parentheses.
     pub restricted: bool,
+    /// yt-dlp moves each finished file out itself, and never over another one.
+    pub playlist: bool,
 }
 
 impl StagingOptions {
@@ -49,6 +55,7 @@ impl StagingOptions {
             key: format!("{hash:016x}"),
             replace: request.options.force_overwrites,
             restricted: request.options.restrict_filenames,
+            playlist: request.is_playlist,
         }
     }
 }
@@ -82,7 +89,27 @@ impl StagingFolder {
             options,
         };
         fs::create_dir_all(&folder.path).await?;
+        if folder.options.playlist {
+            folder.remove_unfinished_audio().await?;
+        }
         Ok(folder)
+    }
+
+    /// A conversion that was stopped halfway has the name of a finished one, so
+    /// yt-dlp would accept it. Only downloads, whole or partial, are continued.
+    async fn remove_unfinished_audio(&self) -> io::Result<()> {
+        static DOWNLOAD: LazyLock<regex::Regex> = LazyLock::new(|| {
+            let source = SOURCE_EXTENSION;
+            regex::Regex::new(&format!(r"\.({source}|part|ytdl|part-Frag\d+(\.part)?)$")).unwrap()
+        });
+        let mut entries = fs::read_dir(&self.path).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let download = DOWNLOAD.is_match(&entry.file_name().to_string_lossy());
+            if !download && entry.file_type().await?.is_file() {
+                fs::remove_file(entry.path()).await?;
+            }
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
@@ -135,6 +162,11 @@ impl StagingFolder {
             .map(|index| moved[index].clone()))
     }
 
+    /// Removes the folder with whatever is left after a complete playlist.
+    pub async fn remove(&self) {
+        let _ = fs::remove_dir_all(&self.path).await;
+    }
+
     /// Never removes contents, so a partial download survives for a retry.
     pub async fn remove_if_empty(&self) {
         let _ = fs::remove_dir(&self.path).await;
@@ -155,9 +187,6 @@ impl Drop for StagingFolder {
 /// request meanwhile takes a fresh one instead. Only names this module creates
 /// are touched.
 pub async fn discard_leftovers(request: &DownloadRequest) {
-    if request.is_playlist {
-        return;
-    }
     let base = format!(".yt-dlp-desktop-{}", StagingOptions::new(request).key);
     let Ok(mut entries) = fs::read_dir(&request.destination).await else {
         return;
@@ -238,6 +267,7 @@ mod tests {
             key: "test".into(),
             replace: false,
             restricted: false,
+            playlist: false,
         }
     }
 
@@ -340,6 +370,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(retry.path(), path);
+    }
+
+    #[tokio::test]
+    async fn an_audio_playlist_continues_downloads_but_not_conversions() {
+        let destination = tempfile::tempdir().unwrap();
+        let playlist = StagingOptions {
+            playlist: true,
+            ..options()
+        };
+        let folder = StagingFolder::claim(destination.path(), playlist.clone())
+            .await
+            .unwrap();
+        for name in [
+            "A.uncut",
+            "B.uncut.part",
+            "B.uncut.part-Frag3.part",
+            "A.mp3",
+            "C.jpg",
+        ] {
+            std::fs::write(folder.path().join(name), "data").unwrap();
+        }
+        drop(folder);
+
+        let folder = StagingFolder::claim(destination.path(), playlist)
+            .await
+            .unwrap();
+        let mut names = std::fs::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            ["A.uncut", "B.uncut.part", "B.uncut.part-Frag3.part"]
+        );
+        folder.remove().await;
+        assert!(!folder.path().exists());
     }
 
     #[tokio::test]
