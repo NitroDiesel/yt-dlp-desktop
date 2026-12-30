@@ -9,7 +9,7 @@ use url::Url;
 use crate::{
     domain::{
         AppSettings, AudioFormat, AudioQuality, DownloadOptions, DownloadRequest, IpVersion,
-        MediaMode, PlaylistOrder, SponsorBlockMode,
+        MediaMode, PlaylistOrder, SponsorBlockMode, VideoContainer,
     },
     error::{AppError, AppResult},
 };
@@ -580,10 +580,12 @@ pub fn build_download_args(
         args,
         destination: Some(PathBuf::from(&request.destination)),
         // Playlists save straight into the destination: skipping items that are
-        // already there is what lets a retry or a repeat run continue. Audio is
-        // still taken out of each file in a private folder first.
-        staging: (!request.is_playlist || options.mode == MediaMode::Audio)
-            .then(|| StagingOptions::new(request)),
+        // already there is what lets a retry or a repeat run continue. Files that
+        // are converted still go through a private folder first.
+        staging: (!request.is_playlist
+            || options.mode == MediaMode::Audio
+            || options.container.is_some())
+        .then(|| StagingOptions::new(request)),
         max_downloads: options.max_downloads.is_some(),
         finished: None,
     })
@@ -592,7 +594,7 @@ pub fn build_download_args(
 /// Audio in its original format first asks for an audio-only file, which is saved
 /// as it is. A site that only has files with video and sound together needs the
 /// sound copied out of one, without converting it. A playlist can hold both kinds,
-/// so it decides for each item instead: see `playlist_audio_args`.
+/// so it decides for each item instead: see `playlist_source_args`.
 fn combined_audio_args(
     request: &DownloadRequest,
     settings: &AppSettings,
@@ -630,24 +632,28 @@ fn combined_audio_args(
 /// One of the few extensions yt-dlp allows but never saves a file with.
 pub(super) const SOURCE_EXTENSION: &str = "uncut";
 
-/// Keeps a playlist's audio extraction away from files that are already there.
+/// Keeps a playlist's conversions away from files that are already there.
 ///
 /// yt-dlp takes a file in the destination with the name of its download for that
-/// download, extracts the sound and deletes it as the source. Naming the sources
-/// so that no other file matches prevents that. An existing file in the chosen
-/// audio format is still found and skipped.
-fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString> {
-    let format = options.audio_format.as_str();
-    let original = options.audio_format == AudioFormat::Best;
+/// download, converts it and deletes it as the source. Naming the sources so that
+/// no other file matches prevents that. An existing file in the chosen format is
+/// still found and skipped. Merged videos get the chosen container directly.
+fn playlist_source_args(options: &DownloadOptions, merging: bool) -> Vec<OsString> {
+    let original = options.mode == MediaMode::Audio && options.audio_format == AudioFormat::Best;
     // Which downloads are sources: a field, and its value for those that aren't.
     let (field, except) = if original {
         ("vcodec", "none")
+    } else if options.mode == MediaMode::Audio {
+        ("ext", options.audio_format.as_str())
+    } else if let Some(container) = options.container {
+        ("ext", container.as_str())
     } else {
-        ("ext", format)
+        return Vec::new();
     };
     // A video that is kept needs its real name, and is never deleted. Without
     // FFmpeg, original audio is only saved where it is a file of its own.
-    if options.keep_video && !original || original && !merging {
+    let kept = options.mode == MediaMode::Audio && options.keep_video && !original;
+    if kept || original && !merging {
         return Vec::new();
     }
     let mut args = vec![
@@ -659,15 +665,24 @@ fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString
     ];
     // yt-dlp repairs some downloads first, and FFmpeg can't tell from this
     // extension which kind of file to write. The first repair is just for videos.
-    // The others only need the sound, and also run on audio that isn't a source and
-    // must stay its own kind: MP4 suits M4A, but not everything original audio is.
-    let repairs = [
-        ("Stretched", "-f matroska"),
-        ("Timestamp", "-vn -f mp4"),
-        ("Duration", "-vn -f mp4"),
-        ("DuplicateMoov", "-vn -f mp4"),
-    ];
-    for (repair, output) in &repairs[..if original { 1 } else { 4 }] {
+    // The others also run on files that aren't a source and must stay their kind.
+    let (video, other) = match options.container {
+        Some(container) if options.mode != MediaMode::Audio => {
+            let kind = match container {
+                VideoContainer::Mp4 => "-f mp4",
+                VideoContainer::Mkv => "-f matroska",
+                VideoContainer::Webm => "-f webm",
+            };
+            (kind, Some(kind))
+        }
+        // Only the sound is needed. MP4 suits M4A, but not everything original
+        // audio can be.
+        _ => ("-f matroska", (!original).then_some("-vn -f mp4")),
+    };
+    let others = ["Timestamp", "Duration", "DuplicateMoov"]
+        .into_iter()
+        .filter_map(|repair| Some((repair, other?)));
+    for (repair, output) in std::iter::once(("Stretched", video)).chain(others) {
         args.push("--postprocessor-args".into());
         args.push(format!("Fixup{repair}+ffmpeg_o:{output}").into());
     }
@@ -690,8 +705,8 @@ const COPY_AUDIO: &str = "ExtractAudio+ffmpeg_o:-c:a copy";
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
     validate_request(request)?;
     let options = &request.options;
-    let playlist_audio = if request.is_playlist && options.mode == MediaMode::Audio {
-        playlist_audio_args(options, settings.ffmpeg_path.is_some())
+    let playlist_sources = if request.is_playlist {
+        playlist_source_args(options, settings.ffmpeg_path.is_some())
     } else {
         Vec::new()
     };
@@ -710,7 +725,7 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
         "--progress-template".into(), format!(r#"download:{event}{{"v":1,"kind":"download","status":%(progress.status|null)j,"downloadedBytes":%(progress.downloaded_bytes|null)j,"totalBytes":%(progress.total_bytes|null)j,"totalBytesEstimate":%(progress.total_bytes_estimate|null)j,"speed":%(progress.speed|null)j,"eta":%(progress.eta|null)j,"filename":%(progress.filename|null)j,"id":%(info.id|null)j,"playlistIndex":%(info.playlist_index|null)j,"playlistCount":%(info.playlist_count|null)j}}"#).into(),
         "--progress-template".into(), format!(r#"postprocess:{event}{{"v":1,"kind":"postprocess","status":%(progress.status|null)j,"postprocessor":%(progress.postprocessor|null)j,"filename":%(info.filepath|null)j}}"#).into(),
         "--print".into(), format!(r#"after_move:{event}{{"v":1,"kind":"after_move","filepath":%(.filepath|null)j,"title":%(.title|null)j,"id":%(id|null)j,"extractorKey":%(extractor_key|null)j,"playlistId":%(playlist_id|null)j,"isLive":%(is_live|null)j}}"#).into(),
-        "-o".into(), output_template(request, &playlist_audio).into(),
+        "-o".into(), output_template(request, !playlist_sources.is_empty()).into(),
         "--retries".into(), settings.retries.to_string().into(), "--fragment-retries".into(), settings.fragment_retries.to_string().into(),
     ];
 
@@ -734,7 +749,7 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
             args.push("--keep-video".into());
         }
     }
-    args.extend(playlist_audio);
+    args.extend(playlist_sources);
     if options.mode != MediaMode::Audio {
         if let Some(container) = options.container {
             // Merged downloads use the container directly; single files are remuxed.
@@ -948,13 +963,20 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
 
 /// The filename template, with the selected section added for clips so a clip
 /// never has the same name as the full video or another clip.
-fn output_template(request: &DownloadRequest, playlist_audio: &[OsString]) -> String {
+fn output_template(request: &DownloadRequest, private_sources: bool) -> String {
     let template = &request.filename_template;
     // The name of a source is only private with its extension at the end.
     let has_extension = [".%(ext)s", ".%(ext)S"]
         .iter()
         .any(|end| template.ends_with(end));
-    if !playlist_audio.is_empty() && !has_extension {
+    if private_sources && !has_extension {
+        // An ending that is already the chosen container isn't repeated.
+        let stem = request
+            .options
+            .container
+            .filter(|_| request.options.mode != MediaMode::Audio)
+            .and_then(|container| template.strip_suffix(&format!(".{}", container.as_str())));
+        let template = stem.unwrap_or(template);
         return format!("{template}.%(ext)s");
     }
     let Some(clip) = request.options.clip.as_ref() else {
@@ -1481,6 +1503,72 @@ mod tests {
         value.options.keep_video = false;
         value.is_playlist = false;
         assert_eq!(after(&value, &settings, "--parse-metadata"), None);
+    }
+
+    #[test]
+    fn a_playlist_container_never_uses_the_name_of_another_file_for_its_source() {
+        let settings = AppSettings {
+            ffmpeg_path: Some("ffmpeg".into()),
+            ..AppSettings::default()
+        };
+        let mut value = request();
+        value.is_playlist = true;
+        for (container, repair) in [
+            (VideoContainer::Mp4, "mp4"),
+            (VideoContainer::Mkv, "matroska"),
+            (VideoContainer::Webm, "webm"),
+        ] {
+            for mode in [MediaMode::Video, MediaMode::Custom] {
+                value.options.mode = mode;
+                value.options.custom_format = Some("b".into());
+                value.options.container = Some(container);
+                let name = container.as_str();
+                let args = args_with(&value, &settings);
+                assert!(args.contains(&format!(
+                    "video:%(ext)s uncut:^(?!{name} ).*(?P<ext>uncut)$"
+                )));
+                for step in ["Stretched", "Timestamp", "Duration", "DuplicateMoov"] {
+                    assert!(args.contains(&format!("Fixup{step}+ffmpeg_o:-f {repair}")));
+                }
+                assert!(!args.iter().any(|argument| argument == "-x"));
+                let plan = build_download_args(&value, &settings).unwrap();
+                assert!(plan.staging.unwrap().playlist);
+            }
+        }
+
+        // The last container is WebM.
+        for (template, expected) in [
+            ("%(title)s.%(ext)s", "%(title)s.%(ext)s"),
+            ("%(title)s.webm", "%(title)s.%(ext)s"),
+            ("%(title)s.mp4", "%(title)s.mp4.%(ext)s"),
+        ] {
+            value.filename_template = template.into();
+            assert_eq!(template_of(&args_with(&value, &settings)), expected);
+        }
+
+        // Nothing is converted without a container, or shared in a single download.
+        value.options.container = None;
+        let args = args_with(&value, &settings);
+        assert!(!args.iter().any(|argument| argument == "--parse-metadata"));
+        assert!(
+            build_download_args(&value, &settings)
+                .unwrap()
+                .staging
+                .is_none()
+        );
+        value.options.container = Some(VideoContainer::Mkv);
+        value.is_playlist = false;
+        let args = args_with(&value, &settings);
+        assert!(!args.iter().any(|argument| argument == "--parse-metadata"));
+        assert_eq!(template_of(&args), "%(title)s.mp4");
+    }
+
+    fn args_with(value: &DownloadRequest, settings: &AppSettings) -> Vec<String> {
+        download_args(value, settings)
+            .unwrap()
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
     }
 
     #[test]

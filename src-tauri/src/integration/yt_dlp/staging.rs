@@ -1,4 +1,4 @@
-//! A private folder per single-media or audio job, inside the chosen destination.
+//! A private folder per single-media or converting job, inside the chosen destination.
 //!
 //! yt-dlp treats a file that already has the right name as its own: it skips
 //! the download, post-processes the file in place, and deletes it as the
@@ -7,7 +7,7 @@
 //! under names that are free. The folder name depends only on the request, so a
 //! retry continues the partial download.
 //!
-//! An audio playlist only downloads and converts here. yt-dlp moves each finished
+//! A playlist that converts its files only downloads and converts them here. yt-dlp moves each finished
 //! file to the destination itself, so the items already there can be skipped.
 
 use std::{
@@ -90,21 +90,29 @@ impl StagingFolder {
         };
         fs::create_dir_all(&folder.path).await?;
         if folder.options.playlist {
-            folder.remove_unfinished_audio().await?;
+            folder.remove_unfinished_conversions().await?;
         }
         Ok(folder)
     }
 
     /// A conversion that was stopped halfway has the name of a finished one, so
     /// yt-dlp would accept it. Only downloads, whole or partial, are continued.
-    async fn remove_unfinished_audio(&self) -> io::Result<()> {
+    /// Those of a video and its separate sound are named like "Title.f137.mp4".
+    async fn remove_unfinished_conversions(&self) -> io::Result<()> {
         static DOWNLOAD: LazyLock<regex::Regex> = LazyLock::new(|| {
             let source = SOURCE_EXTENSION;
             regex::Regex::new(&format!(r"\.({source}|part|ytdl|part-Frag\d+(\.part)?)$")).unwrap()
         });
+        static PART_OF_VIDEO: LazyLock<regex::Regex> =
+            LazyLock::new(|| regex::Regex::new(r"\.f[^.]+\.\w+$").unwrap());
         let mut entries = fs::read_dir(&self.path).await?;
         while let Some(entry) = entries.next_entry().await? {
-            let download = DOWNLOAD.is_match(&entry.file_name().to_string_lossy());
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // A title can end like that too, but then its source is still there.
+            let source = entry.path().with_extension(SOURCE_EXTENSION);
+            let download = DOWNLOAD.is_match(&name)
+                || PART_OF_VIDEO.is_match(&name) && !fs::try_exists(source).await?;
             if !download && entry.file_type().await?.is_file() {
                 fs::remove_file(entry.path()).await?;
             }
@@ -373,7 +381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_audio_playlist_continues_downloads_but_not_conversions() {
+    async fn a_playlist_continues_downloads_but_not_conversions() {
         let destination = tempfile::tempdir().unwrap();
         let playlist = StagingOptions {
             playlist: true,
@@ -388,6 +396,10 @@ mod tests {
             "B.uncut.part-Frag3.part",
             "A.mp3",
             "C.jpg",
+            "D.f137.mp4",
+            "D.f140.m4a.part",
+            "E.final.uncut",
+            "E.final.mkv",
         ] {
             std::fs::write(folder.path().join(name), "data").unwrap();
         }
@@ -403,7 +415,14 @@ mod tests {
         names.sort();
         assert_eq!(
             names,
-            ["A.uncut", "B.uncut.part", "B.uncut.part-Frag3.part"]
+            [
+                "A.uncut",
+                "B.uncut.part",
+                "B.uncut.part-Frag3.part",
+                "D.f137.mp4",
+                "D.f140.m4a.part",
+                "E.final.uncut",
+            ]
         );
         folder.remove().await;
         assert!(!folder.path().exists());
