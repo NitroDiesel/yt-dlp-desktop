@@ -659,17 +659,17 @@ fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString
     ];
     // yt-dlp repairs some downloads first, and FFmpeg can't tell from this
     // extension which kind of file to write. The first repair is just for videos.
-    // The others also run on audio that isn't a source and must stay its own kind:
-    // MP4 suits M4A, but not everything original audio can be.
+    // The others only need the sound, and also run on audio that isn't a source and
+    // must stay its own kind: MP4 suits M4A, but not everything original audio is.
     let repairs = [
-        ("Stretched", "matroska"),
-        ("Timestamp", "mp4"),
-        ("Duration", "mp4"),
-        ("DuplicateMoov", "mp4"),
+        ("Stretched", "-f matroska"),
+        ("Timestamp", "-vn -f mp4"),
+        ("Duration", "-vn -f mp4"),
+        ("DuplicateMoov", "-vn -f mp4"),
     ];
-    for (repair, kind) in &repairs[..if original { 1 } else { 4 }] {
+    for (repair, output) in &repairs[..if original { 1 } else { 4 }] {
         args.push("--postprocessor-args".into());
-        args.push(format!("Fixup{repair}+ffmpeg_o:-f {kind}").into());
+        args.push(format!("Fixup{repair}+ffmpeg_o:{output}").into());
     }
     if original {
         args.extend([
@@ -1442,7 +1442,7 @@ mod tests {
         );
         let args = download_args(&value, &settings).unwrap();
         assert!(args.iter().any(|argument| argument == COPY_AUDIO));
-        let repair = "FixupDuplicateMoov+ffmpeg_o:-f mp4";
+        let repair = "FixupDuplicateMoov+ffmpeg_o:-vn -f mp4";
         assert!(!args.iter().any(|argument| argument == repair));
         assert_eq!(
             after(&value, &settings, "-o").unwrap(),
