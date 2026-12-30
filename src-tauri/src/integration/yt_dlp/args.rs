@@ -8,8 +8,8 @@ use url::Url;
 
 use crate::{
     domain::{
-        AppSettings, AudioFormat, AudioQuality, DownloadRequest, IpVersion, MediaMode,
-        PlaylistOrder, SponsorBlockMode,
+        AppSettings, AudioFormat, AudioQuality, DownloadOptions, DownloadRequest, IpVersion,
+        MediaMode, PlaylistOrder, SponsorBlockMode,
     },
     error::{AppError, AppResult},
 };
@@ -525,15 +525,19 @@ fn format_selector(request: &DownloadRequest, settings: &AppSettings) -> AppResu
             }
         },
         MediaMode::Audio => {
-            let fallback = if options.audio_format == AudioFormat::Best {
-                "ba"
-            } else {
-                "ba/b"
-            };
-            Some(match audio {
-                Some(audio) => format!("{audio}/{fallback}"),
-                None => fallback.to_string(),
-            })
+            // Original audio can only come out of a combined file with FFmpeg. A
+            // single video tries that in a second run.
+            let combined =
+                options.audio_format != AudioFormat::Best || (request.is_playlist && merging);
+            let mut choices = Vec::from_iter(audio);
+            choices.push("ba".into());
+            if combined {
+                if let Some(language) = &options.audio_language {
+                    choices.push(format!("b[language^={language}]"));
+                }
+                choices.push("b".into());
+            }
+            Some(choices.join("/"))
         }
         MediaMode::Custom => Some(options.custom_format.clone().unwrap_or_default()),
     };
@@ -570,23 +574,25 @@ pub fn build_download_args(
     settings: &AppSettings,
 ) -> AppResult<DownloadPlan> {
     let args = download_args(request, settings)?;
+    let options = &request.options;
     Ok(DownloadPlan {
         audio_fallback: combined_audio_args(request, settings, &args),
         args,
         destination: Some(PathBuf::from(&request.destination)),
-        // Playlists download straight into the destination: skipping items that
-        // are already there is what lets a retry or a repeat run continue.
-        staging: (!request.is_playlist).then(|| StagingOptions::new(request)),
-        max_downloads: request.options.max_downloads.is_some(),
+        // Playlists save straight into the destination: skipping items that are
+        // already there is what lets a retry or a repeat run continue. Audio is
+        // still taken out of each file in a private folder first.
+        staging: (!request.is_playlist || options.mode == MediaMode::Audio)
+            .then(|| StagingOptions::new(request)),
+        max_downloads: options.max_downloads.is_some(),
         finished: None,
     })
 }
 
 /// Audio in its original format first asks for an audio-only file, which is saved
 /// as it is. A site that only has files with video and sound together needs the
-/// sound copied out of one, without converting it. Playlists download straight
-/// into the destination, where yt-dlp would take the sound out of a video that is
-/// already there and then delete it, so they never do this.
+/// sound copied out of one, without converting it. A playlist can hold both kinds,
+/// so it decides for each item instead: see `playlist_audio_args`.
 fn combined_audio_args(
     request: &DownloadRequest,
     settings: &AppSettings,
@@ -606,9 +612,7 @@ fn combined_audio_args(
         Some(language) => format!("b[language^={language}]/b").into(),
         None => "b".into(),
     };
-    // yt-dlp makes an MP3 of a codec it has no file type for, such as AC-3.
-    // Sorting picks those last within a language, and copying makes them fail,
-    // so the sound is never converted.
+    // Sorting picks codecs that can't be copied last within a language.
     let extract = [
         "-S",
         "lang,acodec",
@@ -616,12 +620,55 @@ fn combined_audio_args(
         "--audio-format",
         "best",
         "--postprocessor-args",
-        "ExtractAudio+ffmpeg_o:-c:a copy",
+        COPY_AUDIO,
     ]
     .map(OsString::from);
     args.splice(selector + 1..selector + 1, extract);
     Some(args)
 }
+
+/// One of the few extensions yt-dlp allows but never saves a file with.
+pub(super) const SOURCE_EXTENSION: &str = "uncut";
+
+/// Keeps a playlist's audio extraction away from files that are already there.
+///
+/// yt-dlp takes a file in the destination with the name of its download for that
+/// download, extracts the sound and deletes it as the source. Naming the sources
+/// so that no other file matches prevents that. An existing file in the chosen
+/// audio format is still found and skipped.
+fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString> {
+    let source_when = |field: &str, except: &str| {
+        OsString::from(format!(
+            "video:%({field})s {SOURCE_EXTENSION}:^(?!{except} ).*(?P<ext>{SOURCE_EXTENSION})$"
+        ))
+    };
+    if options.audio_format != AudioFormat::Best {
+        // A video that is kept needs its real name, and is never deleted.
+        return if options.keep_video {
+            Vec::new()
+        } else {
+            let format = options.audio_format.as_str();
+            vec!["--parse-metadata".into(), source_when("ext", format)]
+        };
+    }
+    if !merging {
+        return Vec::new();
+    }
+    // Only files with video are sources here. Audio-only ones are saved as they are.
+    vec![
+        "--parse-metadata".into(),
+        source_when("vcodec", "none"),
+        "-x".into(),
+        "--audio-format".into(),
+        format!("{SOURCE_EXTENSION}>best").into(),
+        "--postprocessor-args".into(),
+        COPY_AUDIO.into(),
+    ]
+}
+
+/// yt-dlp makes an MP3 of a codec it has no file type for, such as AC-3. Copying
+/// instead makes that fail, so original audio is never converted.
+const COPY_AUDIO: &str = "ExtractAudio+ffmpeg_o:-c:a copy";
 
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
     validate_request(request)?;
@@ -664,6 +711,9 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
         if options.keep_video {
             args.push("--keep-video".into());
         }
+    }
+    if options.mode == MediaMode::Audio && request.is_playlist {
+        args.extend(playlist_audio_args(options, settings.ffmpeg_path.is_some()));
     }
     if options.mode != MediaMode::Audio {
         if let Some(container) = options.container {
@@ -1332,6 +1382,63 @@ mod tests {
         }
         assert!(args.iter().any(|argument| argument == "--embed-chapters"));
         assert!(needs_ffmpeg(&value.options));
+    }
+
+    #[test]
+    fn playlist_audio_never_uses_the_name_of_a_video_for_its_source() {
+        let settings = AppSettings {
+            ffmpeg_path: Some("ffmpeg".into()),
+            ..AppSettings::default()
+        };
+        let mut value = request();
+        value.is_playlist = true;
+        value.options.mode = MediaMode::Audio;
+        let after = |value: &DownloadRequest, settings: &AppSettings, flag: &str| {
+            let args = download_args(value, settings).unwrap();
+            let index = args.iter().position(|argument| argument == flag)?;
+            Some(args[index + 1].to_string_lossy().into_owned())
+        };
+
+        // Original audio: only combined files are sources.
+        value.options.audio_language = Some("de".into());
+        assert_eq!(
+            after(&value, &settings, "-f").unwrap(),
+            "ba[language^=de]/ba/b[language^=de]/b"
+        );
+        assert_eq!(
+            after(&value, &settings, "--parse-metadata").unwrap(),
+            "video:%(vcodec)s uncut:^(?!none ).*(?P<ext>uncut)$"
+        );
+        assert_eq!(
+            after(&value, &settings, "--audio-format").unwrap(),
+            "uncut>best"
+        );
+        assert_eq!(
+            after(&value, &settings, "--postprocessor-args").unwrap(),
+            COPY_AUDIO
+        );
+        let without_ffmpeg = AppSettings::default();
+        assert_eq!(
+            after(&value, &without_ffmpeg, "-f").unwrap(),
+            "ba[language^=de]/ba"
+        );
+        assert_eq!(after(&value, &without_ffmpeg, "-x"), None);
+
+        // Conversions: everything not yet in the chosen format is a source.
+        value.options.audio_language = None;
+        value.options.audio_format = AudioFormat::Opus;
+        assert_eq!(after(&value, &settings, "-f").unwrap(), "ba/b");
+        assert_eq!(
+            after(&value, &settings, "--parse-metadata").unwrap(),
+            "video:%(ext)s uncut:^(?!opus ).*(?P<ext>uncut)$"
+        );
+        value.options.keep_video = true;
+        assert_eq!(after(&value, &settings, "--parse-metadata"), None);
+
+        // A single video works in its own folder instead.
+        value.options.keep_video = false;
+        value.is_playlist = false;
+        assert_eq!(after(&value, &settings, "--parse-metadata"), None);
     }
 
     #[test]

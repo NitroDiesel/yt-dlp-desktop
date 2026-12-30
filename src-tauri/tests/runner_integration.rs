@@ -6,17 +6,19 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::TcpListener,
     path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use tokio_util::sync::CancellationToken;
 use yt_dlp_desktop_lib::{
-    domain::{AppSettings, DownloadOptions, DownloadRequest, MediaMode},
+    domain::{AppSettings, AudioFormat, DownloadOptions, DownloadRequest, MediaMode},
     integration::{
         dependencies::DependencyManager,
         yt_dlp::{
             DownloadPlan, FinishedStore, RunnerEvent, RunnerOutcome, build_download_args,
-            run_download,
+            discard_leftovers, run_download,
         },
     },
 };
@@ -492,4 +494,183 @@ async fn the_bundled_engine_reports_progress_and_keeps_existing_files() {
     let (outcome, _) = run(&engine, plan).await;
     assert!(outcome.error.is_none(), "{:?}", outcome.diagnostics);
     assert!(!outcome.output_created);
+}
+
+/// The bundled FFmpeg beside the engine.
+fn bundled_ffmpeg(engine: &Path) -> PathBuf {
+    let name = engine.file_name().unwrap().to_str().unwrap();
+    engine.with_file_name(name.replacen("yt-dlp", "ffmpeg", 1))
+}
+
+/// A page with a playlist of real media: two videos with sound, a separate audio
+/// file and one that is missing. Returns its link and the files requested so far.
+/// Links that start with /slow/ never send the end of a video.
+fn serve_playlist(ffmpeg: &Path, media: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
+    for (name, codecs) in [
+        ("one.mp4", ["-c:v", "mpeg4", "-c:a", "aac"].as_slice()),
+        ("two.mp4", &["-c:v", "mpeg4", "-c:a", "aac", "-g", "1"]),
+        ("three.m4a", &["-vn", "-c:a", "aac"]),
+    ] {
+        let status = Command::new(ffmpeg)
+            .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=d=2:s=320x180"])
+            .args(["-f", "lavfi", "-i", "sine=d=2"])
+            .args(codecs)
+            .arg(media.join(name))
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+    let page = r#"<title>List</title>
+        <video><source src="one.mp4" type="video/mp4"></video>
+        <video><source src="two.mp4" type="video/mp4"></video>
+        <audio><source src="three.m4a" type="audio/mp4"></audio>
+        <video><source src="missing.mp4" type="video/mp4"></video>"#;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (media, log) = (media.to_path_buf(), requests.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let _ = reader.read_line(&mut first);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|read| read > 2) {
+                line.clear();
+            }
+            let mut words = first.split_whitespace();
+            let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            let (folder, name) = path.rsplit_once('/').unwrap_or_default();
+            let (kind, body) = if name == "list.html" {
+                ("text/html", Some(page.as_bytes().to_vec()))
+            } else {
+                log.lock().unwrap().push(name.to_owned());
+                ("video/mp4", std::fs::read(media.join(name)).ok())
+            };
+            let status = if body.is_some() {
+                "200 OK"
+            } else {
+                "404 Not Found"
+            };
+            let body = body.unwrap_or_default();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if method == "HEAD" {
+                continue;
+            }
+            if folder == "/slow" && kind != "text/html" {
+                let _ = stream.write_all(&body[..body.len() / 2]);
+                let _ = stream.flush();
+                // Kept open: the download waits until it is cancelled.
+                std::mem::forget(stream);
+            } else {
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+    (format!("http://{address}/list.html"), requests)
+}
+
+/// yt-dlp takes a video with the right name for its download and deletes it after
+/// extracting the sound. Only the real engine can show that ours survive.
+#[tokio::test]
+async fn audio_playlists_leave_existing_videos_alone() {
+    let Some(engine) = bundled_engine() else {
+        return;
+    };
+    let ffmpeg = bundled_ffmpeg(&engine);
+    let media = tempfile::tempdir().unwrap();
+    let (link, requests) = serve_playlist(&ffmpeg, media.path());
+    let slow_link = link.replace("/list.html", "/slow/list.html");
+    let settings = AppSettings {
+        ffmpeg_path: Some(ffmpeg.to_string_lossy().into_owned()),
+        ..AppSettings::default()
+    };
+
+    for (format, extension) in [(AudioFormat::Mp3, "mp3"), (AudioFormat::Best, "m4a")] {
+        let folder = tempfile::tempdir().unwrap();
+        let videos = ["list-1.mp4", "list-2.mp4"].map(|name| folder.path().join(name));
+        for video in &videos {
+            std::fs::copy(media.path().join("one.mp4"), video).unwrap();
+        }
+        let original = std::fs::read(&videos[0]).unwrap();
+        let unchanged = || {
+            videos
+                .iter()
+                .all(|video| std::fs::read(video).is_ok_and(|bytes| bytes == original))
+        };
+        let mut value = request(folder.path(), &slow_link, true);
+        value.filename_template = "%(id)s.%(ext)s".into();
+        value.options.mode = MediaMode::Audio;
+        value.options.audio_format = format;
+
+        // Cancelled during a download.
+        let cancel = CancellationToken::new();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let plan = build_download_args(&value, &settings).unwrap();
+        let started = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                while let Some(event) = receiver.recv().await {
+                    if matches!(event, RunnerEvent::Progress(_)) {
+                        cancel.cancel();
+                    }
+                }
+            }
+        });
+        let outcome = run_download(&engine, plan, cancel, sender).await.unwrap();
+        started.await.unwrap();
+        assert!(outcome.cancelled, "{:?}", outcome.diagnostics);
+        assert!(unchanged(), "after cancelling as {extension}");
+        discard_leftovers(&value).await;
+        assert_eq!(files_in(folder.path()), ["list-1.mp4", "list-2.mp4"]);
+
+        // The last item is missing, so the run fails after saving the others.
+        value.url = link.clone();
+        let data = tempfile::tempdir().unwrap();
+        let store = FinishedStore::new(data.path().into());
+        let mut plan = build_download_args(&value, &settings).unwrap();
+        plan.finished = store.begin(FIRST_RUN, &value, &settings);
+        let (outcome, _) = run(&engine, plan).await;
+        assert!(outcome.error.is_some());
+        assert!(outcome.output_created);
+        assert!(unchanged(), "after a failure as {extension}");
+        let audio = [1, 2, 3].map(|item| format!("list-{item}.{extension}"));
+        let mut expected = Vec::from(audio.clone());
+        expected.extend(["list-1.mp4".into(), "list-2.mp4".into()]);
+        expected.sort();
+        assert_eq!(files_in(folder.path()), expected);
+
+        // A retry requests only what is not there yet.
+        std::fs::remove_file(folder.path().join(&audio[1])).unwrap();
+        requests.lock().unwrap().clear();
+        store.carry_over(FIRST_RUN, RETRY);
+        let mut plan = build_download_args(&value, &settings).unwrap();
+        plan.finished = store.begin(RETRY, &value, &settings);
+        run(&engine, plan).await;
+        assert!(unchanged(), "after a retry as {extension}");
+        assert_eq!(files_in(folder.path()), expected);
+        let requested = requests.lock().unwrap().clone();
+        assert!(requested.contains(&"two.mp4".into()), "{requested:?}");
+        assert!(!requested.contains(&"one.mp4".into()), "{requested:?}");
+
+        // Adding the playlist again keeps the audio that is there.
+        let kept = folder.path().join(&audio[0]);
+        let mut mine = std::fs::read(&kept).unwrap();
+        mine.extend(b"mine");
+        std::fs::write(&kept, &mine).unwrap();
+        value.options.embed_metadata = false;
+        let plan = build_download_args(&value, &settings).unwrap();
+        run(&engine, plan).await;
+        assert!(unchanged(), "after a repeat as {extension}");
+        assert!(
+            std::fs::read(&kept).unwrap() == mine,
+            "{extension} replaced"
+        );
+        assert_eq!(files_in(folder.path()), expected);
+    }
 }
