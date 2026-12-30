@@ -503,13 +503,24 @@ fn bundled_ffmpeg(engine: &Path) -> PathBuf {
 }
 
 /// A page with a playlist of real media: two videos with sound, a separate audio
-/// file and one that is missing. Returns its link and the files requested so far.
+/// file, audio in two parts that yt-dlp has to repair, and a missing video.
+/// Returns its link and the files requested so far.
 /// Links that start with /slow/ never send the end of a video.
 fn serve_playlist(ffmpeg: &Path, media: &Path) -> (String, Arc<Mutex<Vec<String>>>) {
     for (name, codecs) in [
         ("one.mp4", ["-c:v", "mpeg4", "-c:a", "aac"].as_slice()),
         ("two.mp4", &["-c:v", "mpeg4", "-c:a", "aac", "-g", "1"]),
         ("three.m4a", &["-vn", "-c:a", "aac"]),
+        (
+            "part.m4a",
+            &[
+                "-vn",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+            ],
+        ),
     ] {
         let status = Command::new(ffmpeg)
             .args(["-v", "error", "-f", "lavfi", "-i", "testsrc=d=2:s=320x180"])
@@ -524,7 +535,15 @@ fn serve_playlist(ffmpeg: &Path, media: &Path) -> (String, Arc<Mutex<Vec<String>
         <video><source src="one.mp4" type="video/mp4"></video>
         <video><source src="two.mp4" type="video/mp4"></video>
         <audio><source src="three.m4a" type="audio/mp4"></audio>
+        <audio><source src="four.mpd" type="application/dash+xml"></audio>
         <video><source src="missing.mp4" type="video/mp4"></video>"#;
+    let period = r#"<Period duration="PT2S"><AdaptationSet mimeType="audio/mp4">
+        <Representation id="1" codecs="mp4a.40.2" bandwidth="69000"><SegmentList duration="2">
+        <SegmentURL media="part.m4a"/></SegmentList></Representation></AdaptationSet></Period>"#;
+    let manifest = format!(
+        r#"<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static">{period}{period}</MPD>"#
+    );
+    std::fs::write(media.join("four.mpd"), manifest).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -562,7 +581,7 @@ fn serve_playlist(ffmpeg: &Path, media: &Path) -> (String, Arc<Mutex<Vec<String>
             if method == "HEAD" {
                 continue;
             }
-            if folder == "/slow" && kind != "text/html" {
+            if folder == "/slow" && name.ends_with(".mp4") {
                 let _ = stream.write_all(&body[..body.len() / 2]);
                 let _ = stream.flush();
                 // Kept open: the download waits until it is cancelled.
@@ -607,6 +626,8 @@ async fn audio_playlists_leave_existing_videos_alone() {
         value.filename_template = "%(id)s.%(ext)s".into();
         value.options.mode = MediaMode::Audio;
         value.options.audio_format = format;
+        // Adding tags would write the files again and hide a wrong type.
+        value.options.embed_metadata = false;
 
         // Cancelled during a download.
         let cancel = CancellationToken::new();
@@ -639,11 +660,18 @@ async fn audio_playlists_leave_existing_videos_alone() {
         assert!(outcome.error.is_some());
         assert!(outcome.output_created);
         assert!(unchanged(), "after a failure as {extension}");
-        let audio = [1, 2, 3].map(|item| format!("list-{item}.{extension}"));
+        let audio = [1, 2, 3, 4].map(|item| format!("list-{item}.{extension}"));
         let mut expected = Vec::from(audio.clone());
         expected.extend(["list-1.mp4".into(), "list-2.mp4".into()]);
         expected.sort();
         assert_eq!(files_in(folder.path()), expected);
+
+        if format == AudioFormat::Best {
+            for name in &audio {
+                let bytes = std::fs::read(folder.path().join(name)).unwrap();
+                assert_eq!(&bytes[4..8], b"ftyp", "{name} is not an M4A file");
+            }
+        }
 
         // A retry requests only what is not there yet.
         std::fs::remove_file(folder.path().join(&audio[1])).unwrap();
@@ -663,7 +691,6 @@ async fn audio_playlists_leave_existing_videos_alone() {
         let mut mine = std::fs::read(&kept).unwrap();
         mine.extend(b"mine");
         std::fs::write(&kept, &mine).unwrap();
-        value.options.embed_metadata = false;
         let plan = build_download_args(&value, &settings).unwrap();
         run(&engine, plan).await;
         assert!(unchanged(), "after a repeat as {extension}");

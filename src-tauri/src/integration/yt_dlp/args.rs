@@ -637,33 +637,38 @@ pub(super) const SOURCE_EXTENSION: &str = "uncut";
 /// so that no other file matches prevents that. An existing file in the chosen
 /// audio format is still found and skipped.
 fn playlist_audio_args(options: &DownloadOptions, merging: bool) -> Vec<OsString> {
-    let source_when = |field: &str, except: &str| {
-        OsString::from(format!(
-            "video:%({field})s {SOURCE_EXTENSION}:^(?!{except} ).*(?P<ext>{SOURCE_EXTENSION})$"
-        ))
-    };
-    if options.audio_format != AudioFormat::Best {
+    // What is a source, and what it is turned into.
+    let (source, format) = if options.audio_format != AudioFormat::Best {
         // A video that is kept needs its real name, and is never deleted.
-        return if options.keep_video {
-            Vec::new()
-        } else {
-            let format = options.audio_format.as_str();
-            vec!["--parse-metadata".into(), source_when("ext", format)]
-        };
-    }
-    if !merging {
+        if options.keep_video {
+            return Vec::new();
+        }
+        ("%(ext)s", None)
+    } else if merging {
+        // Only files with video. Audio-only ones are saved as they are.
+        ("%(vcodec)s", Some(format!("{SOURCE_EXTENSION}>best")))
+    } else {
         return Vec::new();
-    }
-    // Only files with video are sources here. Audio-only ones are saved as they are.
-    vec![
+    };
+    let mut args = vec![
         "--parse-metadata".into(),
-        source_when("vcodec", "none"),
-        "-x".into(),
-        "--audio-format".into(),
-        format!("{SOURCE_EXTENSION}>best").into(),
-        "--postprocessor-args".into(),
-        COPY_AUDIO.into(),
-    ]
+        format!("video:{source} {SOURCE_EXTENSION}:^(?!none ).*(?P<ext>{SOURCE_EXTENSION})$")
+            .into(),
+    ];
+    // yt-dlp repairs some downloads first, and FFmpeg can't tell from this
+    // extension which kind of file to write.
+    // Original audio-only files aren't sources and must stay the kind they are,
+    // so there only the repair that is just for videos gets one.
+    let repairs = ["Stretched", "Timestamp", "Duration", "DuplicateMoov"];
+    for repair in &repairs[..if format.is_some() { 1 } else { 4 }] {
+        args.push("--postprocessor-args".into());
+        args.push(format!("Fixup{repair}+ffmpeg_o:-f matroska").into());
+    }
+    if let Some(format) = format {
+        args.extend(["-x".into(), "--audio-format".into(), format.into()]);
+        args.extend(["--postprocessor-args".into(), COPY_AUDIO.into()]);
+    }
+    args
 }
 
 /// yt-dlp makes an MP3 of a codec it has no file type for, such as AC-3. Copying
@@ -673,6 +678,11 @@ const COPY_AUDIO: &str = "ExtractAudio+ffmpeg_o:-c:a copy";
 fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult<Vec<OsString>> {
     validate_request(request)?;
     let options = &request.options;
+    let playlist_audio = if request.is_playlist && options.mode == MediaMode::Audio {
+        playlist_audio_args(options, settings.ffmpeg_path.is_some())
+    } else {
+        Vec::new()
+    };
     let event = "__YTDLP_GUI__";
     // A staged job replaces files when it moves them out, not while it works.
     let overwrite = if options.force_overwrites && request.is_playlist {
@@ -688,7 +698,7 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
         "--progress-template".into(), format!(r#"download:{event}{{"v":1,"kind":"download","status":%(progress.status|null)j,"downloadedBytes":%(progress.downloaded_bytes|null)j,"totalBytes":%(progress.total_bytes|null)j,"totalBytesEstimate":%(progress.total_bytes_estimate|null)j,"speed":%(progress.speed|null)j,"eta":%(progress.eta|null)j,"filename":%(progress.filename|null)j,"id":%(info.id|null)j,"playlistIndex":%(info.playlist_index|null)j,"playlistCount":%(info.playlist_count|null)j}}"#).into(),
         "--progress-template".into(), format!(r#"postprocess:{event}{{"v":1,"kind":"postprocess","status":%(progress.status|null)j,"postprocessor":%(progress.postprocessor|null)j,"filename":%(info.filepath|null)j}}"#).into(),
         "--print".into(), format!(r#"after_move:{event}{{"v":1,"kind":"after_move","filepath":%(.filepath|null)j,"title":%(.title|null)j,"id":%(id|null)j,"extractorKey":%(extractor_key|null)j,"playlistId":%(playlist_id|null)j,"isLive":%(is_live|null)j}}"#).into(),
-        "-o".into(), output_template(request).into(),
+        "-o".into(), output_template(request, &playlist_audio).into(),
         "--retries".into(), settings.retries.to_string().into(), "--fragment-retries".into(), settings.fragment_retries.to_string().into(),
     ];
 
@@ -712,9 +722,7 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
             args.push("--keep-video".into());
         }
     }
-    if options.mode == MediaMode::Audio && request.is_playlist {
-        args.extend(playlist_audio_args(options, settings.ffmpeg_path.is_some()));
-    }
+    args.extend(playlist_audio);
     if options.mode != MediaMode::Audio {
         if let Some(container) = options.container {
             // Merged downloads use the container directly; single files are remuxed.
@@ -928,8 +936,12 @@ fn download_args(request: &DownloadRequest, settings: &AppSettings) -> AppResult
 
 /// The filename template, with the selected section added for clips so a clip
 /// never has the same name as the full video or another clip.
-fn output_template(request: &DownloadRequest) -> String {
+fn output_template(request: &DownloadRequest, playlist_audio: &[OsString]) -> String {
     let template = &request.filename_template;
+    // The name of a source is only private with its extension at the end.
+    if !playlist_audio.is_empty() && !template.ends_with(".%(ext)s") {
+        return format!("{template}.%(ext)s");
+    }
     let Some(clip) = request.options.clip.as_ref() else {
         return template.clone();
     };
@@ -1413,9 +1425,13 @@ mod tests {
             after(&value, &settings, "--audio-format").unwrap(),
             "uncut>best"
         );
+        let args = download_args(&value, &settings).unwrap();
+        assert!(args.iter().any(|argument| argument == COPY_AUDIO));
+        let repair = "FixupDuplicateMoov+ffmpeg_o:-f matroska";
+        assert!(!args.iter().any(|argument| argument == repair));
         assert_eq!(
-            after(&value, &settings, "--postprocessor-args").unwrap(),
-            COPY_AUDIO
+            after(&value, &settings, "-o").unwrap(),
+            value.filename_template
         );
         let without_ffmpeg = AppSettings::default();
         assert_eq!(
@@ -1424,16 +1440,24 @@ mod tests {
         );
         assert_eq!(after(&value, &without_ffmpeg, "-x"), None);
 
-        // Conversions: everything not yet in the chosen format is a source.
+        // Conversions: every download is a source, whatever its name ends with.
         value.options.audio_language = None;
         value.options.audio_format = AudioFormat::Opus;
         assert_eq!(after(&value, &settings, "-f").unwrap(), "ba/b");
         assert_eq!(
             after(&value, &settings, "--parse-metadata").unwrap(),
-            "video:%(ext)s uncut:^(?!opus ).*(?P<ext>uncut)$"
+            "video:%(ext)s uncut:^(?!none ).*(?P<ext>uncut)$"
+        );
+        let args = download_args(&value, &settings).unwrap();
+        assert!(args.iter().any(|argument| argument == repair));
+        value.filename_template = "%(title)s.mp4".into();
+        assert_eq!(
+            after(&value, &settings, "-o").unwrap(),
+            "%(title)s.mp4.%(ext)s"
         );
         value.options.keep_video = true;
         assert_eq!(after(&value, &settings, "--parse-metadata"), None);
+        assert_eq!(after(&value, &settings, "-o").unwrap(), "%(title)s.mp4");
 
         // A single video works in its own folder instead.
         value.options.keep_video = false;
