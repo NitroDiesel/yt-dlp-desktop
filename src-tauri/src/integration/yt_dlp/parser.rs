@@ -1,15 +1,22 @@
 use serde::{Deserialize, Deserializer};
+use serde_json::Value;
 
 use crate::{
     domain::DownloadProgress,
     error::{AppError, AppResult},
 };
 
+use super::finished_items::ItemIdentity;
+
 const SENTINEL: &str = "__YTDLP_GUI__";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProtocolEvent {
-    Download(DownloadProgress),
+    Download {
+        progress: DownloadProgress,
+        /// The ID of the item being downloaded.
+        id: Value,
+    },
     PostProcess {
         stage: String,
         filename: Option<String>,
@@ -17,6 +24,7 @@ pub enum ProtocolEvent {
     AfterMove {
         filepath: String,
         title: Option<String>,
+        item: ItemIdentity,
     },
 }
 
@@ -40,6 +48,8 @@ struct Record {
     postprocessor: Option<String>,
     filepath: Option<String>,
     title: Option<String>,
+    #[serde(flatten)]
+    item: ItemIdentity,
 }
 
 /// Plain words for yt-dlp's post-processor names, shown as the current step.
@@ -89,17 +99,20 @@ pub fn parse_protocol_line(line: &str) -> AppResult<Option<ProtocolEvent>> {
                         None
                     }
                 });
-            Ok(Some(ProtocolEvent::Download(DownloadProgress {
-                percent,
-                downloaded_bytes: record.downloaded_bytes,
-                total_bytes: total,
-                speed_bytes_per_second: record.speed,
-                eta_seconds: record.eta,
-                playlist_index: record.playlist_index,
-                playlist_count: record.playlist_count,
-                filename: record.filename,
-                stage: record.status,
-            })))
+            Ok(Some(ProtocolEvent::Download {
+                id: record.item.id,
+                progress: DownloadProgress {
+                    percent,
+                    downloaded_bytes: record.downloaded_bytes,
+                    total_bytes: total,
+                    speed_bytes_per_second: record.speed,
+                    eta_seconds: record.eta,
+                    playlist_index: record.playlist_index,
+                    playlist_count: record.playlist_count,
+                    filename: record.filename,
+                    stage: record.status,
+                },
+            }))
         }
         "postprocess" => Ok(Some(ProtocolEvent::PostProcess {
             stage: stage_label(record.postprocessor.as_deref().unwrap_or_default()).into(),
@@ -110,6 +123,7 @@ pub fn parse_protocol_line(line: &str) -> AppResult<Option<ProtocolEvent>> {
             .map(|filepath| ProtocolEvent::AfterMove {
                 filepath,
                 title: record.title,
+                item: record.item,
             })
             .map(Some)
             .ok_or_else(|| AppError::Parse("Completion record did not contain a filepath".into())),
@@ -123,7 +137,8 @@ mod tests {
     #[test]
     fn parses_tolerant_download_record() {
         let line = r#"noise __YTDLP_GUI__{"v":1,"kind":"download","status":"downloading","downloadedBytes":50,"totalBytes":100,"totalBytesEstimate":null,"speed":25.5,"eta":2,"filename":"café.mp4","playlistIndex":null,"playlistCount":null}"#;
-        let Some(ProtocolEvent::Download(progress)) = parse_protocol_line(line).unwrap() else {
+        let Some(ProtocolEvent::Download { progress, .. }) = parse_protocol_line(line).unwrap()
+        else {
             panic!()
         };
         assert_eq!(progress.percent, Some(50.0));
@@ -132,7 +147,8 @@ mod tests {
     #[test]
     fn accepts_fractional_size_estimates() {
         let line = r#"__YTDLP_GUI__{"v":1,"kind":"download","status":"downloading","downloadedBytes":1024,"totalBytes":null,"totalBytesEstimate":4096.75,"eta":1.5}"#;
-        let Some(ProtocolEvent::Download(progress)) = parse_protocol_line(line).unwrap() else {
+        let Some(ProtocolEvent::Download { progress, .. }) = parse_protocol_line(line).unwrap()
+        else {
             panic!()
         };
         assert_eq!(progress.total_bytes, Some(4096));
